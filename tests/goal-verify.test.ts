@@ -20,7 +20,7 @@ test("approved check runs on exact committed contents away from the normal check
       'const fs = require("node:fs"); const cwd = process.cwd();',
       'if (cwd === process.argv[1] || fs.readFileSync("candidate.txt", "utf8") !== "original") process.exit(2);',
       'fs.writeFileSync("candidate.txt", "verification-only");'
-    ].join("\n"), root]);
+    ].join(" "), root]);
     assert.deepEqual(check, { commit });
     assert.equal(await readFile(join(root, "candidate.txt"), "utf8"), "original");
     assert.equal(git("worktree", "list", "--porcelain").split("\n").filter((line) => line.startsWith("worktree ")).length, 1);
@@ -30,7 +30,7 @@ test("approved check runs on exact committed contents away from the normal check
       'const { spawn } = require("node:child_process");',
       'const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 1000)"], { detached: true, stdio: ["ignore", 1, 2] });',
       'child.unref();'
-    ].join("\n");
+    ].join(" ");
     assert.match((await verifyGoalCheck(root, [process.execPath, "-e", background])).error ?? "", /process output did not close/);
     const aborted = AbortSignal.abort();
     assert.equal((await verifyGoalCheck(root, [process.execPath, "-e", "process.exit(0)"], aborted)).commit, undefined);
