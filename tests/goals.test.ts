@@ -217,6 +217,25 @@ test("canContinue false, abort, and journal failures never dispatch a phantom co
   assert.match(broken.notices.join(" "), /could not persist/);
 });
 
+test("block and complete do not release the audit fence inside the same turn", async () => {
+  for (const action of ["block", "complete"]) {
+    const h = harness();
+    await h.command("Ship it");
+    await h.run();
+    await h.command('check R1 ["npm","test"]');
+    await h.tool({ action: "ready", requirement: "R1" });
+    await h.settle();
+    const verified = await h.tool({ action: "verify", requirement: "R1" });
+    assert.equal(verified.details.ok, true);
+    const receipts = [h.goals.current()!.requirements![0]!.evidence!.id];
+    assert.equal((await h.tool({ action, receipts })).details.ok, true);
+    assert.equal((await h.guard("edit"))?.block, true, action);
+    assert.equal((await h.guard("mcp_tool"))?.block, true, action);
+    await h.events.get("agent_settled")!({ aborted: false }, h.ctx);
+    assert.equal(await h.guard("edit"), undefined, "a later interaction after settlement is outside that audit");
+  }
+});
+
 test("unfinished scratch tasks alone do not start the goal loop", async () => {
   const h = harness();
   h.todos.add("Ordinary todo");

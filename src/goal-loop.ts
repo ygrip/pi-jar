@@ -59,6 +59,7 @@ export class GoalLoop {
   private prompting = 0;
   private queued = false;
   private verifying = false;
+  private auditTurn = false;
   private failedPersistence = false;
   private roleLabel: string | undefined;
   private restoreRole: (() => Promise<void>) | undefined;
@@ -134,6 +135,7 @@ export class GoalLoop {
       goal.text,
       goal.approvedPlan ? "<approved-plan>\n" + goal.approvedPlan + "\n</approved-plan>" : "",
       "The approved requirements in jar_goal get are the source of truth. jar_todo is scratch space only.",
+      "Verification needs a clean committed candidate. If the user authorized commits, prepare it before marking the last item ready. Otherwise report that the user needs to provide or authorize a commit; do not commit implicitly.",
       "Implement each requirement, then call jar_goal ready with its ID. Ready means candidate for audit, not verified.",
       "Commit the candidate only within user authorization. Do not report success from a dirty checkout.",
       "Audit is read-only. Use jar_goal verify with an ID to run only its human-approved check.",
@@ -146,7 +148,7 @@ export class GoalLoop {
     return [
       `[PI-JAR GOAL ${goal.id} · ${audit ? "audit" : "implement"} · round ${round}/${this.maxRounds()}]`,
       audit ? "Inspect the goal without changing files. Run its approved checks with jar_goal verify; if a check is missing, report the blocker. Do not infer pass from text."
-        : "Continue until each open requirement is implemented. Call jar_goal ready for each implemented item.",
+        : "Continue until each open requirement is implemented. Prepare a clean commit only if authorized; otherwise report the blocker. Then call jar_goal ready for each implemented item.",
       "Use jar_goal get for the complete requirement list."
     ].join("\n");
   }
@@ -303,6 +305,9 @@ export class GoalLoop {
           this.options.changed?.(ctx);
           return;
         }
+        if (verb === "check" || verb.startsWith("check ")) {
+          ctx.ui.notify('Use /goal check R1 ["command","arg"] without secrets.', "warning"); return;
+        }
         if (verb === "resume") {
           const goal = store.current();
           if (!goal || (goal.status !== "paused" && goal.status !== "active")) { ctx.ui.notify(goal ? "Goal is " + goal.status : "No goal to resume", "info"); return; }
@@ -326,7 +331,7 @@ export class GoalLoop {
       }
     });
 
-    this.pi.on("session_start", () => { this.goalToolOffered = false; this.queued = false; this.roleLabel = undefined; this.failedPersistence = false; });
+    this.pi.on("session_start", () => { this.goalToolOffered = false; this.queued = false; this.auditTurn = false; this.roleLabel = undefined; this.failedPersistence = false; });
     this.pi.on("ui_prompt_start", () => { this.prompting++; });
     this.pi.on("ui_prompt_end", () => { this.prompting = Math.max(0, this.prompting - 1); });
 
@@ -340,11 +345,11 @@ export class GoalLoop {
 
     this.pi.on("tool_call", async (event) => {
       const goal = this.goal();
-      if (!goal || goal.status !== "active" || this.options.planActive()) return;
-      if (this.failedPersistence || goal.phase === "audit") {
+      if (this.auditTurn || (goal?.status === "active" && (this.failedPersistence || goal.phase === "audit"))) {
         if (!AUDIT_TOOLS.has(event.toolName)) return { block: true, reason: "Goal audit permits only read tools and scoped goal actions; source changes and shell/extension tools are blocked." };
         return;
       }
+      if (!goal || goal.status !== "active" || this.options.planActive()) return;
       if (goal.requirements?.some((item) => !item.ready)) return;
       const input = event.input && typeof event.input === "object" ? event.input as Record<string, unknown> : {};
       const unsafeCommand = !(typeof input.command === "string" && isSafePlanCommand(input.command));
@@ -366,6 +371,7 @@ export class GoalLoop {
       const store = this.options.goals();
       if (store?.isActive() && !store.ensureScope()) this.failClosed(ctx);
       const goal = store?.current();
+      this.auditTurn = goal?.status === "active" && goal.phase === "audit";
       // jar_goal is only useful while a goal runs; inactive, it costs no schema or rules tokens. Tools sit
       // at the front of the prompt, so once offered it stays for the session instead of toggling per goal.
       if (goal && goal.status !== "complete") this.goalToolOffered = true;
@@ -404,7 +410,8 @@ export class GoalLoop {
       const audit = !!goal.requirements?.length && goal.requirements.every((item) => item.ready);
       const round = goal.rounds + 1;
       if (!store.setRound(round, audit ? "audit" : "implement")) { this.failClosed(ctx); return; }
-      // This phase change takes place only at a run boundary, never inside an audit tool call.
+      // This latch changes only at native run boundaries, not inside a block/complete/gap tool batch.
+      this.auditTurn = audit;
       try { await this.useRole(audit ? "advisor" : "implement", ctx); }
       catch { this.pause(ctx, "could not activate the next goal role"); return; }
       this.options.changed?.(ctx);
@@ -416,12 +423,16 @@ export class GoalLoop {
     });
 
     this.pi.on("agent_settled", async (event, ctx) => {
+      const hadRole = !!this.restoreRole;
       this.queued = false;
+      this.auditTurn = false;
       if (event?.aborted) this.pause(ctx, "interrupted");
-      await this.restore();
-      this.options.changed?.(ctx);
+      if (hadRole) {
+        await this.restore();
+        this.options.changed?.(ctx);
+      }
     });
 
-    this.pi.on("session_shutdown", async () => { this.queued = false; await this.restore(); });
+    this.pi.on("session_shutdown", async () => { this.queued = false; this.auditTurn = false; await this.restore(); });
   }
 }

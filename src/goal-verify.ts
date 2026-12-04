@@ -16,6 +16,7 @@ function run(cwd: string, argv: readonly string[], env: NodeJS.ProcessEnv, ms: n
     let output = "";
     let stopReason = "";
     let settled = false;
+    let drain: NodeJS.Timeout | undefined;
     const stop = (reason: string) => {
       if (stopReason || settled) return;
       stopReason = reason;
@@ -23,18 +24,28 @@ function run(cwd: string, argv: readonly string[], env: NodeJS.ProcessEnv, ms: n
         if (unix && child.pid) process.kill(-child.pid, "SIGKILL");
         else child.kill("SIGKILL");
       } catch { /* may already be closed */ }
+      if (!drain) drain = setTimeout(abandonPipes, 250);
     };
     const abort = () => stop("aborted");
     const timer = setTimeout(() => stop("timed out"), ms);
     signal?.addEventListener("abort", abort, { once: true });
-    if (signal?.aborted) abort();
     const finish = (ok: boolean, report?: string) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (drain) clearTimeout(drain);
       signal?.removeEventListener("abort", abort);
       resolve({ ok: ok && !stopReason, output: stopReason || report || output.trim() });
     };
+    function abandonPipes(): void {
+      // A subprocess that escaped the approved tooling's process group can retain its pipes
+      // after the leader exits. Never success or wait indefinitely on that unknown state.
+      finish(false, "process output did not close");
+      child.stdout.destroy();
+      child.stderr.destroy();
+      child.unref();
+    }
+    if (signal?.aborted) abort();
     const collect = (part: Buffer) => {
       if (output.length >= MAX_OUTPUT) return;
       output += part.toString().slice(0, MAX_OUTPUT - output.length);
@@ -42,6 +53,7 @@ function run(cwd: string, argv: readonly string[], env: NodeJS.ProcessEnv, ms: n
     child.stdout.on("data", collect);
     child.stderr.on("data", collect);
     child.once("error", (error) => finish(false, error.message));
+    child.once("exit", () => { if (!drain && !settled) drain = setTimeout(() => { stop("process output did not close"); abandonPipes(); }, 250); });
     child.once("close", (code) => finish(code === 0));
   });
 }
@@ -53,7 +65,7 @@ function gitEnv(): NodeJS.ProcessEnv {
 }
 
 const git = (cwd: string, args: string[], signal?: AbortSignal) =>
-  run(cwd, ["git", "-c", "core.hooksPath=" + (process.platform === "win32" ? "NUL" : "/dev/null"), ...args], gitEnv(), 10000, signal);
+  run(cwd, ["git", "-c", "core.hooksPath=" + (process.platform === "win32" ? "NUL" : "/dev/null"), "-c", "core.fsmonitor=false", ...args], gitEnv(), 10000, signal);
 
 /** Clean tracked and untracked state, bound to the repo's current full commit. */
 export async function goalCandidate(cwd: string, signal?: AbortSignal): Promise<string | undefined> {
