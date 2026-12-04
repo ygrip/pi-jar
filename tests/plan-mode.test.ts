@@ -4,6 +4,8 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PLAN_SUBMIT_TOOL, PlanMode, planDirectory, resolvePlanPath } from "../src/plan.ts";
+import { GoalLoop } from "../src/goal-loop.ts";
+import { GoalStore } from "../src/goals.ts";
 import { TodoStore } from "../src/tasks.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ModelRoleManager } from "../src/model-roles.ts";
@@ -43,7 +45,7 @@ function harness(options: { reviewAction?: string; role?: string } = {}) {
     sendUserMessage(text: string, opts?: { deliverAs?: string }) { sent.push({ text, options: opts }); }
   } as unknown as ExtensionAPI;
   const ctx = {
-    hasUI: true, mode: "tui", cwd,
+    hasUI: true, mode: "tui", cwd, isIdle: () => true, hasPendingMessages: () => false,
     sessionManager: { getBranch: () => branch, getSessionId: () => "session-1" },
     ui: { theme: { fg: (_color: string, text: string) => text }, setStatus() {}, notify(message: string) { notices.push(message); },
       custom: async () => ({ action: reviewAction, ...(options.role ? { role: options.role } : {}) }) },
@@ -60,7 +62,7 @@ function harness(options: { reviewAction?: string; role?: string } = {}) {
   const dir = planDirectory("session-1", root);
   const writePlan = (name: string, text: string) => { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, name), text); return join(dir, name); };
   const submit = (path: string) => tools.get(PLAN_SUBMIT_TOOL)!.execute("id", { path }, undefined, undefined, ctx);
-  return { events, commands, ctx, sent, notices, entries, todos, plan, dir, writePlan, submit, activated, cwd,
+  return { pi, roles, events, commands, ctx, sent, notices, entries, todos, plan, dir, writePlan, submit, activated, cwd,
     active: () => active, setBranch: (next: unknown[]) => { branch = next; },
     compact: () => compactOptions, setReviewAction: (action: string) => { reviewAction = action; } };
 }
@@ -116,6 +118,25 @@ test("submit validates structure, then review approval seeds todos and sends the
   assert.deepEqual(h.todos.all().map((item) => item.title), ["Register the hello command", "Add a test"]);
   assert.equal(h.plan.isEnabled(), false);
   assert.ok(h.active().includes("remote_get"));
+});
+
+test("reviewing an actual mixed plan starts a scoped goal, not a scratch-only follow-up", async () => {
+  const h = harness({ reviewAction: "implement" });
+  const goals = new GoalStore(() => {});
+  const loop = new GoalLoop(h.pi, { goals: () => goals, todos: () => h.todos, roles: h.roles, planActive: () => h.plan.isEnabled() });
+  h.plan.setOnApproved((ctx, title, text, steps) => loop.start(ctx, title, steps, text));
+  await h.commands.get("plan")!("", h.ctx);
+  const doc = GOOD_PLAN.replace("1. Register the hello command", "1. P0: Implement").replace("2. Add a test", "- P1: Integration\n- P2: Documentation");
+  assert.equal((await h.submit(h.writePlan("all-phases.md", doc))).terminate, true);
+  await h.events.get("agent_settled")!({}, h.ctx);
+  assert.equal(h.plan.isEnabled(), false);
+  assert.deepEqual(h.sent.map(({ text }) => text), ["Work toward the active goal: Add hello command"]);
+  assert.deepEqual(goals.current()?.requirements?.map(({ id, text }) => [id, text]), [
+    ["R1", "P0: Implement"], ["R2", "P1: Integration"], ["R3", "P2: Documentation"]
+  ]);
+  assert.equal(goals.current()?.approvedPlan, doc.trim());
+  assert.equal(h.todos.write([]), undefined);
+  assert.equal(goals.current()?.requirements?.length, 3);
 });
 
 test("chosen continuation role activates after approval", async () => {
