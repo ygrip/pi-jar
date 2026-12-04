@@ -1,12 +1,45 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
-import { runProcess } from "../src/async-process.ts";
+import { runProcess, signalProcessTree } from "../src/async-process.ts";
 import { createDelegateWorktree, GIT_EXECUTABLE_ENV } from "../src/delegate-worktree.ts";
 
 const node = process.execPath;
+
+test("Windows process-tree termination reports taskkill failures", async () => {
+  const leader = new EventEmitter() as EventEmitter & { pid: number; kill: (signal: NodeJS.Signals) => void };
+  leader.pid = 42;
+  const signals: NodeJS.Signals[] = [];
+  leader.kill = (signal) => signals.push(signal);
+  const taskkill = new EventEmitter() as EventEmitter & { kill: () => void };
+  taskkill.kill = () => {};
+  const calls: unknown[][] = [];
+  const spawnTaskkill = ((...args: unknown[]) => { calls.push(args); return taskkill; }) as never;
+  const pending = signalProcessTree(leader as never, "SIGTERM", "win32", spawnTaskkill);
+  taskkill.emit("close", 1);
+  assert.equal(await pending, false);
+  assert.deepEqual(calls[0]?.slice(0, 2), ["taskkill", ["/pid", "42", "/T", "/F"]]);
+  assert.deepEqual(signals, ["SIGTERM"]);
+});
+
+test("Windows process-tree termination is bounded when taskkill hangs", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const leader = new EventEmitter() as EventEmitter & { pid: number; kill: (signal: NodeJS.Signals) => void };
+  leader.pid = 43;
+  const signals: NodeJS.Signals[] = [];
+  leader.kill = (signal) => signals.push(signal);
+  const taskkill = new EventEmitter() as EventEmitter & { kill: () => void };
+  let taskkillKilled = false;
+  taskkill.kill = () => { taskkillKilled = true; };
+  const pending = signalProcessTree(leader as never, "SIGTERM", "win32", (() => taskkill) as never);
+  t.mock.timers.tick(1000);
+  assert.equal(await pending, false);
+  assert.equal(taskkillKilled, true);
+  assert.deepEqual(signals, ["SIGTERM"]);
+});
 
 test("async process explicitly closes empty and non-empty stdin", async () => {
   const empty = await runProcess(node, ["-e", "let n=0;process.stdin.on('data',x=>n+=x.length);process.stdin.on('end',()=>process.stdout.write(String(n)))"], { input: Buffer.alloc(0) });
@@ -77,9 +110,8 @@ test("a descendant holding pipes after the leader exits cannot hang completion",
   const file = join(dir, "pid");
   let pid: number | undefined;
   try {
-    const output = await runProcess(node, ["-e", "const {spawn}=require('node:child_process');const c=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:['ignore',1,2]});require('node:fs').writeFileSync(process.argv[1],String(c.pid));console.log('leader done');process.exit(0)", file], { timeoutMs: 2000 });
+    await assert.rejects(runProcess(node, ["-e", "const {spawn}=require('node:child_process');const c=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:['ignore',1,2]});require('node:fs').writeFileSync(process.argv[1],String(c.pid));console.log('leader done');process.exit(0)", file], { timeoutMs: 2000 }), /process output did not close/);
     pid = Number(readFileSync(file, "utf8"));
-    assert.equal(output.toString().trim(), "leader done");
     await new Promise(resolve => setTimeout(resolve, 50));
     assert.throws(() => process.kill(pid!, 0), { code: "ESRCH" });
   } finally {

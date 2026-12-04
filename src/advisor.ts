@@ -232,6 +232,7 @@ export function registerAdvisor(pi: ExtensionAPI, roles: ModelRoleManager, optio
     if ([...consultationControllers].filter(controller => !controller.signal.aborted).length >= MAX_ADVISOR_RUNNING) throw new Error("Advisor is busy; wait for or cancel an existing request");
     const owner = generation, token = Symbol(), controller = new AbortController();
     const request = boundedRequest(supplied);
+    const usage = options.usage.scoped(ctx);
     const forwardAbort = () => controller.abort(signal?.reason);
     signal?.addEventListener("abort", forwardAbort, { once: true });
     consultationControllers.add(controller); consultations.add(token);
@@ -259,8 +260,7 @@ export function registerAdvisor(pi: ExtensionAPI, roles: ModelRoleManager, optio
         const conversation = transcript(sessionBranch(ctx) as readonly Entry[], 12_000);
         const git = await gitState(ctx, controller.signal);
         controller.signal.throwIfAborted();
-        const usage = options.usage;
-        const requestUsage = usage && { add: (call: SideCall) => { if (owner === generation) usage.add(call); } };
+        const requestUsage = { add: (call: SideCall) => { if (owner === generation) usage.add(call); } };
         const answer = await askRole(selectedContext, selectedRoles, requestUsage, "advisor", ADVISOR_SYSTEM, advisorPrompt(request, conversation, git), controller.signal);
         return { ...answer, model: answer.model.slice(0, 200), text: answer.text.slice(0, ANSWER_LIMIT) };
       };

@@ -26,12 +26,13 @@ function harness(options: { activateDefault?: () => boolean } = {}) {
   const notices: string[] = [];
   const models: string[] = [];
   const thinking: string[] = [];
+  let currentThinking = "off";
   const pi = {
     on(name: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void>) { events.set(name, handler); },
     registerCommand(name: string, spec: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) { commands.set(name, spec.handler); },
     async setModel(model: { id: string }) { models.push(model.id); return true; },
-    setThinkingLevel(level: string) { thinking.push(level); },
-    getThinkingLevel: () => "off"
+    setThinkingLevel(level: string) { currentThinking = level; thinking.push(level); },
+    getThinkingLevel: () => currentThinking
   } as unknown as ExtensionAPI;
   const ctx = {
     hasUI: false, mode: "print", cwd: undefined as string | undefined,
@@ -263,4 +264,28 @@ test("scout and reviewer on the main model warn only when a cheaper model is ava
   assert.deepEqual(premiumRoleWarnings(h.manager, on(undefined)), [], "no main model, no claim");
   await h.commands.get("roles")!("list", on(big));
   assert.match(h.notices.at(-1)!, /\n⚠ reviewer subagents run on the main model p\/big/, "/roles list shows the warning");
+}));
+
+test("temporary workflow roles expose inherited, unavailable, and actual fallback effort", withAgentDir(async () => {
+  const h = harness();
+  const ctx = { ...h.ctx, model: { provider: "p", id: "current" },
+    modelRegistry: { ...h.ctx.modelRegistry, find: (_provider: string, id: string) => id === "fallback" ? { provider: "p", id } : undefined }
+  } as unknown as ExtensionContext;
+  const inherited = await h.manager.activateTemporaryWithResult("advisor", ctx);
+  assert.deepEqual({ ...inherited, restore: undefined }, {
+    outcome: "inherited", role: "advisor", provider: "p", model: "current", thinking: "off", restore: undefined
+  });
+  h.manager.update("advisor", "p/missing:high");
+  const unavailable = await h.manager.activateTemporaryWithResult("advisor", ctx);
+  assert.equal(unavailable.outcome, "unavailable");
+  assert.equal(unavailable.model, "current");
+  assert.equal(unavailable.thinking, "off");
+  h.manager.updateFallbacks("advisor", ["p/fallback:minimal"]);
+  const applied = await h.manager.activateTemporaryWithResult("advisor", ctx);
+  assert.deepEqual({ ...applied, restore: undefined }, {
+    outcome: "applied", role: "advisor", provider: "p", model: "fallback", thinking: "minimal", fallbackIndex: 1, restore: undefined
+  });
+  await applied.restore();
+  assert.deepEqual(h.models, ["fallback", "current"]);
+  assert.deepEqual(h.thinking, ["minimal", "off"]);
 }));

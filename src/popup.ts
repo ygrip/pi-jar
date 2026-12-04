@@ -24,7 +24,7 @@ export function popup<T>(ctx: ExtensionContext, factory: Factory<T>, options: Po
     let scroll = 0;
     let height = 24;
     let width = 80;
-    let source: string[] = [];
+    let source: readonly string[] = [];
     let hits: number[] = [];
     let shown: number[] = [];
     let follow = false;

@@ -36,11 +36,12 @@ test("kill stops the process group and invalid input is rejected", async () => {
   const events: ShellEvent[] = [];
   const manager = new ShellManager((event) => events.push(event));
   try {
-    const job = manager.start({ command: "sleep 30 & sleep 30; wait", cwd: tmpdir() });
+    const job = manager.start({ command: "echo ready; sleep 30 & sleep 30; wait", cwd: tmpdir() });
+    await waitFor(() => manager.output(job.id).includes("ready"));
     assert.equal(manager.running(), 1);
     assert.equal(manager.kill(job.id), true);
     await waitFor(() => events.some((event) => event.kind === "exit"));
-    assert.equal(manager.get(job.id)!.status, "killed");
+    assert.equal(manager.get(job.id)!.status, "killed", manager.get(job.id)!.error ?? "");
     assert.equal(manager.kill(job.id), false, "already stopped");
     assert.throws(() => manager.start({ command: "  ", cwd: tmpdir() }), /command is required/);
     assert.throws(() => manager.start({ command: "true", cwd: tmpdir(), watch: "(" }), /invalid watch pattern/);
@@ -77,7 +78,80 @@ test("jar_shell tool starts, lists, reads and kills", async () => {
   } finally { manager.dispose(); }
 });
 
-test("shell exit with inherited pipes still emits exactly one terminal event", (t) => {
+test("Windows shell capacity stays reserved until tree termination settles", async () => {
+  for (const terminated of [true, false]) {
+    const children: any[] = [];
+    const spawnChild = () => {
+      const child = new EventEmitter() as any;
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.pid = 42;
+      child.exitCode = null;
+      child.kill = () => {};
+      children.push(child);
+      return child;
+    };
+    let finishTermination!: (result: boolean) => void;
+    const termination = new Promise<boolean>((resolve) => { finishTermination = resolve; });
+    const manager = new ShellManager(() => {}, spawnChild as never, {
+      platform: "win32",
+      signalTree: (() => termination) as never
+    });
+    try {
+      const job = manager.start({ command: "test", cwd: tmpdir() });
+      for (let index = 1; index < MAX_RUNNING_SHELLS; index++) manager.start({ command: "test", cwd: tmpdir() });
+      assert.equal(manager.kill(job.id), true);
+      children[0].emit("close", 0, null);
+      assert.equal(manager.get(job.id)?.complete, false);
+      assert.throws(() => manager.start({ command: "another", cwd: tmpdir() }), /shells can be active/);
+      finishTermination(terminated);
+      await Promise.resolve();
+      assert.equal(manager.get(job.id)?.complete, true);
+      if (!terminated) assert.match(manager.get(job.id)?.error ?? "", /could not confirm/);
+      assert.doesNotThrow(() => manager.start({ command: "another", cwd: tmpdir() }));
+    } finally { manager.dispose(); }
+  }
+});
+
+test("Windows stream errors retain capacity until process-tree cleanup finishes", async () => {
+  const child = new EventEmitter() as any;
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  child.pid = 42;
+  let finishTermination!: (result: boolean) => void;
+  const termination = new Promise<boolean>((resolve) => { finishTermination = resolve; });
+  const manager = new ShellManager(() => {}, (() => child) as never, { platform: "win32", signalTree: (() => termination) as never });
+  try {
+    const job = manager.start({ command: "test", cwd: tmpdir() });
+    child.stdout.emit("error", new Error("stream failed"));
+    child.emit("close", 1, null);
+    assert.equal(manager.get(job.id)?.complete, false);
+    finishTermination(false);
+    await Promise.resolve();
+    assert.equal(manager.get(job.id)?.complete, true);
+    assert.match(manager.get(job.id)?.error ?? "", /could not confirm/);
+  } finally { manager.dispose(); }
+});
+
+test("POSIX leader close after cancellation still kills the process group", async () => {
+  const child = new EventEmitter() as any;
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  child.pid = 42;
+  const signals: string[] = [];
+  const manager = new ShellManager(() => {}, (() => child) as never, {
+    platform: "linux", signalTree: (async (_child: unknown, signal: string | undefined) => { signals.push(signal ?? "SIGKILL"); return true; }) as never
+  });
+  try {
+    const job = manager.start({ command: "test", cwd: tmpdir() });
+    assert.equal(manager.kill(job.id), true);
+    child.emit("close", 0, null);
+    assert.deepEqual(signals, ["SIGTERM", "SIGKILL"]);
+    assert.equal(manager.get(job.id)?.complete, true);
+  } finally { manager.dispose(); }
+});
+
+test("shell drain expiry fails rather than reporting success when descendants keep pipes open", (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const child = new EventEmitter() as any;
   child.stdout = new EventEmitter();
@@ -92,12 +166,14 @@ test("shell exit with inherited pipes still emits exactly one terminal event", (
   assert.equal(manager.running(), 0);
   t.mock.timers.tick(250);
   assert.deepEqual(events.map(event => event.kind), ["exit"]);
+  assert.equal(manager.get(job.id)!.status, "failed");
+  assert.match(manager.get(job.id)!.error ?? "", /output did not close/);
   assert.deepEqual(manager.output(job.id), ["partial output"]);
   child.emit("close", 0, null);
   assert.equal(events.length, 1, "late close must not duplicate the exit notification");
 });
 
-test("kill is bounded when a shell ignores signals and never emits close", (t) => {
+test("kill is bounded when a shell ignores signals and never emits close", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const child = new EventEmitter() as any;
   child.stdout = new EventEmitter();
@@ -106,11 +182,13 @@ test("kill is bounded when a shell ignores signals and never emits close", (t) =
   const killed: string[] = [];
   child.kill = (signal: string) => killed.push(signal);
   const events: ShellEvent[] = [];
-  const manager = new ShellManager(event => events.push(event), (() => child) as never);
+  const manager = new ShellManager(event => events.push(event), (() => child) as never, { platform: "linux" });
   const job = manager.start({ command: "test", cwd: tmpdir() });
   assert.equal(manager.kill(job.id), true);
   assert.deepEqual(killed, ["SIGTERM"]);
+  await Promise.resolve();
   t.mock.timers.tick(3000);
+  await Promise.resolve();
   assert.ok(killed.includes("SIGKILL"));
   assert.equal(events.length, 1);
   assert.equal(manager.get(job.id)!.status, "killed");
@@ -134,7 +212,7 @@ test("shell spawn errors followed by close notify only once", () => {
 
 type FakeChild = EventEmitter & { stdout: EventEmitter; stderr: EventEmitter; exitCode: number | null; signals: string[]; kill(signal: string): void };
 /** Fake children without a pid, so signalProcessTree falls back to child.kill (never a real group). */
-function fakeShells(options?: ConstructorParameters<typeof ShellManager>[2]) {
+function fakeShells(options?: ConstructorParameters<typeof ShellManager>[2], onEvent: (event: ShellEvent) => void = () => {}) {
   const children: FakeChild[] = [];
   const spawnFake = (() => {
     const child: FakeChild = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), exitCode: null as number | null, signals: [] as string[],
@@ -142,7 +220,7 @@ function fakeShells(options?: ConstructorParameters<typeof ShellManager>[2]) {
     children.push(child);
     return child;
   }) as never;
-  return { children, manager: new ShellManager(() => {}, spawnFake, options) };
+  return { children, manager: new ShellManager(onEvent, spawnFake, options) };
 }
 const emitLines = (child: FakeChild, prefix: string, count: number, width: number, from = 0) =>
   child.stdout.emit("data", Array.from({ length: count }, (_, index) => `${prefix}${from + index}:`.padEnd(width, ".")).join("\n") + "\n");
@@ -285,7 +363,7 @@ test("read cursors survive trimming, cap new lines and show a growing partial li
 
 test("pruning keeps killed-in-grace jobs managed and dispose reclaims draining trees", (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const { children, manager } = fakeShells();
+  const { children, manager } = fakeShells({ platform: "linux" });
   const stubborn = manager.start({ command: "ignore TERM", cwd: tmpdir() });
   manager.kill(stubborn.id);
   for (let index = 0; index < 25; index++) { manager.start({ command: "true", cwd: tmpdir() }); children.at(-1)!.emit("close", 0, null); }
@@ -295,7 +373,7 @@ test("pruning keeps killed-in-grace jobs managed and dispose reclaims draining t
   children.at(-1)!.emit("exit", 0, null);
   assert.equal(manager.get(draining.id)!.complete, false);
   manager.dispose();
-  assert.deepEqual(children.at(-1)!.signals, ["SIGKILL"], "dispose reclaims a draining tree immediately");
+  assert.deepEqual(children.at(-1)!.signals, ["SIGKILL"], "dispose reclaims POSIX groups after leader exit");
   t.mock.timers.tick(3000);
   assert.deepEqual(children[0]!.signals.slice(0, 2), ["SIGTERM", "SIGKILL"], "the kill grace still ends a stubborn process");
 });
@@ -304,20 +382,75 @@ const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catc
 
 test("stats report live processes, purpose and retained chars; dispose leaves nothing running", async () => {
   const manager = new ShellManager(() => {});
-  const service = manager.start({ command: "sleep 30 & echo $!; wait", cwd: tmpdir(), name: "dev", watch: "^\\d+$" });
-  const task = manager.start({ command: "printf 'one\\ntwo\\n'", cwd: tmpdir() });
-  await waitFor(() => manager.get(task.id)!.complete === true && manager.output(service.id).length > 0);
-  const descendant = Number(manager.output(service.id, 1)[0]);
-  const stats = manager.stats();
-  assert.deepEqual({ live: stats.live, finished: stats.finished, services: stats.services, budget: stats.budgetChars, oldest: stats.oldestLiveStartedAt },
-    { live: 1, finished: 1, services: 1, budget: 4 * 1024 * 1024, oldest: service.startedAt });
-  assert.deepEqual(stats.jobs, [
-    { id: service.id, name: "dev", status: "running", purpose: "service", pid: service.pid, chars: String(descendant).length },
-    { id: task.id, name: task.name, status: "exited", purpose: "task", chars: 6 }
-  ]);
-  assert.equal(stats.retainedChars, 6 + String(descendant).length);
-  assert.ok(alive(service.pid!) && alive(descendant));
-  manager.dispose();
-  await waitFor(() => !alive(service.pid!) && !alive(descendant));
-  assert.deepEqual([manager.stats().live, manager.stats().retainedChars], [0, 0]);
+  // MSYS Bash exposes its own PID space for $!, so use Node's Win32 PID on Windows.
+  try {
+    const command = process.platform === "win32"
+      ? `node -e 'const c=require("node:child_process").spawn(process.execPath,["-e","setTimeout(() => {}, 30000)"]); console.log(c.pid); setTimeout(() => {}, 30000)'`
+      : "sleep 30 & echo $!; wait";
+    const service = manager.start({ command, cwd: tmpdir(), name: "dev", watch: "^\\d+$" });
+    const task = manager.start({ command: "printf 'one\\ntwo\\n'", cwd: tmpdir() });
+    await waitFor(() => manager.get(task.id)!.complete === true && manager.output(service.id).length > 0);
+    const descendant = Number(manager.output(service.id, 1)[0]);
+    const stats = manager.stats();
+    assert.deepEqual({ live: stats.live, finished: stats.finished, services: stats.services, budget: stats.budgetChars, oldest: stats.oldestLiveStartedAt },
+      { live: 1, finished: 1, services: 1, budget: 4 * 1024 * 1024, oldest: service.startedAt });
+    assert.deepEqual(stats.jobs, [
+      { id: service.id, name: "dev", status: "running", purpose: "service", pid: service.pid, chars: String(descendant).length },
+      { id: task.id, name: task.name, status: "exited", purpose: "task", chars: 6 }
+    ]);
+    assert.equal(stats.retainedChars, 6 + String(descendant).length);
+    assert.ok(alive(service.pid!) && alive(descendant));
+    manager.dispose();
+    await waitFor(() => !alive(service.pid!) && !alive(descendant));
+    assert.deepEqual([manager.stats().live, manager.stats().retainedChars], [0, 0]);
+  } finally { manager.dispose(); }
+});
+
+test("independent stdout and stderr partial lines cannot corrupt each other or readiness", () => {
+  const { manager, children } = fakeShells();
+  try {
+    const job = manager.start({ command: "true", cwd: tmpdir(), watch: "^ready on 3000$" });
+    children[0]!.stdout.emit("data", "ready ");
+    children[0]!.stderr.emit("data", "\x1b[31mWARN\x1b[0m\n");
+    assert.deepEqual(manager.output(job.id), ["WARN", "ready "]);
+    children[0]!.stdout.emit("data", "on 3000\r\n");
+    assert.deepEqual(manager.output(job.id), ["WARN", "ready on 3000"]);
+    assert.equal(manager.get(job.id)?.matched, "ready on 3000");
+  } finally { manager.dispose(); }
+});
+
+test("startup exceptions report a terminal job and release capacity", () => {
+  const events: ShellEvent[] = [];
+  const failed = (() => { throw new Error("spawn failure"); }) as never;
+  const manager = new ShellManager((event) => events.push(event), failed);
+  try {
+    for (let index = 0; index < MAX_RUNNING_SHELLS + 1; index++) {
+      const job = manager.start({ command: "true", cwd: tmpdir() });
+      assert.equal(job.status, "failed");
+      assert.equal(job.complete, true);
+      assert.equal(job.error, "spawn failure");
+    }
+    assert.equal(manager.stats().live, 0);
+    assert.equal(events.length, MAX_RUNNING_SHELLS + 1);
+  } finally { manager.dispose(); }
+});
+
+test("runtime deadline is independent of the caller and slots stay reserved through termination", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const events: ShellEvent[] = [];
+  const { manager, children } = fakeShells({ platform: "linux" }, (event) => events.push(event));
+  try {
+    const job = manager.start({ command: "true", cwd: tmpdir(), timeoutMs: 20 });
+    for (let index = 1; index < MAX_RUNNING_SHELLS; index++) manager.start({ command: "true", cwd: tmpdir() });
+    t.mock.timers.tick(20);
+    assert.equal(manager.get(job.id)?.error, "timed out after 20ms");
+    assert.deepEqual(children[0]!.signals, ["SIGTERM"]);
+    assert.throws(() => manager.start({ command: "true", cwd: tmpdir() }), /shells can be active/);
+    t.mock.timers.tick(3000);
+    await Promise.resolve();
+    assert.deepEqual(children[0]!.signals, ["SIGTERM", "SIGKILL"]);
+    assert.equal(manager.get(job.id)?.complete, true);
+    assert.equal(events.filter((event) => event.kind === "exit" && event.job.id === job.id).length, 1);
+    assert.throws(() => manager.start({ command: "true", cwd: tmpdir(), timeoutMs: 0 }), /timeoutMs/);
+  } finally { manager.dispose(); }
 });

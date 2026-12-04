@@ -24,6 +24,11 @@ export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhi
 export type RoleScope = "global" | "project";
 export interface RoleAssignment { provider: string; model: string; thinking?: ThinkingLevel }
 export interface ResolvedRole extends RoleAssignment { via: string[] }
+export interface RoleActivationResult {
+  role: string; outcome: "applied" | "inherited" | "unavailable";
+  provider?: string; model?: string; thinking?: ThinkingLevel; fallbackIndex?: number;
+}
+export interface TemporaryRoleActivation extends RoleActivationResult { restore: () => Promise<void> }
 export interface RoleTag { name?: string; color?: string }
 export interface RoleConfig { version: 2; roles: Record<string, string>; cycleOrder?: string[]; tags?: Record<string, RoleTag>; fallbacks?: Record<string, string[]> }
 export interface RoleRow {
@@ -279,24 +284,31 @@ export class ModelRoleManager {
     catch { /* status is decorative */ }
   }
 
-  async activate(role: string, ctx: ExtensionContext, quiet = false): Promise<boolean> {
+  /** Report the actual model and effort even when a configured role cannot be activated. */
+  private activationResult(role: string, outcome: RoleActivationResult["outcome"],
+    model: ExtensionContext["model"], fallbackIndex?: number): RoleActivationResult {
+    const thinking = this.pi.getThinkingLevel();
+    return { role, outcome, ...(model ? { provider: model.provider, model: model.id } : {}),
+      ...(isThinking(thinking) ? { thinking } : {}), ...(fallbackIndex !== undefined ? { fallbackIndex } : {}) };
+  }
+
+  private async activateRole(role: string, ctx: ExtensionContext, quiet: boolean): Promise<RoleActivationResult> {
     const primary = resolveRole(this.merged(), role);
     const primaryError = primary && "error" in primary ? primary.error : undefined;
     const candidates = this.resolveCandidates(role);
     if (!candidates.length) {
       if (primaryError) {
         if (!quiet) ctx.ui.notify("Role " + role + ": " + primaryError, "warning");
-        return false;
+        return this.activationResult(role, "unavailable", ctx.model);
       }
       if (!quiet) ctx.ui.notify("Role " + role + " follows the current model; assign one with /roles", "info");
       this.active = role;
       this.status(ctx);
-      return true;
+      return this.activationResult(role, "inherited", ctx.model);
     }
 
     const failures: string[] = [];
-    for (let index = 0; index < candidates.length; index++) {
-      const candidate = candidates[index]!;
+    for (const [index, candidate] of candidates.entries()) {
       const model = ctx.modelRegistry.find(candidate.provider, candidate.model);
       if (!model) { failures.push(candidate.provider + "/" + candidate.model + " not found"); continue; }
       let changed: boolean;
@@ -306,27 +318,38 @@ export class ModelRoleManager {
       if (candidate.thinking) this.withApplying(() => this.pi.setThinkingLevel(candidate.thinking!));
       this.active = role;
       this.status(ctx);
+      // An unavailable or malformed primary can leave the first candidate itself a fallback.
+      const fallbackIndex = primary && !("error" in primary) ? index : index + 1;
+      const result = this.activationResult(role, "applied", model, fallbackIndex);
       if (!quiet) {
         ctx.ui.notify("Role " + role + " · " + candidate.provider + "/" + candidate.model
-          + (candidate.thinking ? " · " + candidate.thinking : "") + (index ? " · fallback " + index : ""), "info");
+          + (result.thinking ? " · " + result.thinking : "") + (fallbackIndex ? " · fallback " + fallbackIndex : ""), "info");
       }
-      return true;
+      return result;
     }
 
     if (!quiet) ctx.ui.notify("No usable model for role " + role + ": " + failures.join("; "), "warning");
-    return false;
+    return this.activationResult(role, "unavailable", ctx.model);
   }
 
-  /** Switch to a role for a bounded workflow; the returned function restores the previous model. */
-  async activateTemporary(role: string, ctx: ExtensionContext): Promise<() => Promise<void>> {
-    if (!this.resolveCandidates(role).length) return async () => {};
+  async activate(role: string, ctx: ExtensionContext, quiet = false): Promise<boolean> {
+    return (await this.activateRole(role, ctx, quiet)).outcome !== "unavailable";
+  }
+
+  /** Switch to a role for a bounded workflow and expose the effective settings. */
+  async activateTemporaryWithResult(role: string, ctx: ExtensionContext): Promise<TemporaryRoleActivation> {
+    const primary = resolveRole(this.merged(), role);
+    const noop = async () => {};
+    if (!this.resolveCandidates(role).length) {
+      return { ...this.activationResult(role, primary && "error" in primary ? "unavailable" : "inherited", ctx.model), restore: noop };
+    }
     const previousModel = ctx.model;
     const previousThinking = this.pi.getThinkingLevel();
     const previousActive = this.active;
-    const applied = await this.activate(role, ctx, true);
-    if (!applied) return async () => {};
+    const result = await this.activateRole(role, ctx, true);
+    if (result.outcome !== "applied") return { ...result, restore: noop };
     const epoch = this.manualEpoch;
-    return async () => {
+    return { ...result, restore: async () => {
       // A model or effort the user picked during the workflow wins over the saved one.
       if (this.manualEpoch !== epoch) return;
       this.applying = true;
@@ -334,7 +357,11 @@ export class ModelRoleManager {
       finally { this.applying = false; }
       this.active = previousActive;
       this.status(ctx);
-    };
+    } };
+  }
+
+  async activateTemporary(role: string, ctx: ExtensionContext): Promise<() => Promise<void>> {
+    return (await this.activateTemporaryWithResult(role, ctx)).restore;
   }
 
   private withApplying(action: () => void): void {

@@ -4,6 +4,8 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PLAN_SUBMIT_TOOL, PlanMode, planDirectory, resolvePlanPath } from "../src/plan.ts";
+import { GoalLoop } from "../src/goal-loop.ts";
+import { GoalStore } from "../src/goals.ts";
 import { TodoStore } from "../src/tasks.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ModelRoleManager } from "../src/model-roles.ts";
@@ -40,10 +42,11 @@ function harness(options: { reviewAction?: string; role?: string } = {}) {
     getAllTools: () => ["read", "bash", "write", "edit", "jar_ask", "remote_get", PLAN_SUBMIT_TOOL].map((name) => ({ name })),
     setActiveTools(names: string[]) { active = [...names]; },
     appendEntry(_type: string, data: unknown) { entries.push(data); },
-    sendUserMessage(text: string, opts?: { deliverAs?: string }) { sent.push({ text, options: opts }); }
+    sendUserMessage(text: string, opts?: { deliverAs?: string }) { sent.push({ text, options: opts }); },
+    sendMessage(message: { content: string }, opts?: { deliverAs?: string }) { sent.push({ text: message.content, options: opts }); }
   } as unknown as ExtensionAPI;
   const ctx = {
-    hasUI: true, mode: "tui", cwd,
+    hasUI: true, mode: "tui", cwd, isIdle: () => true, hasPendingMessages: () => false,
     sessionManager: { getBranch: () => branch, getSessionId: () => "session-1" },
     ui: { theme: { fg: (_color: string, text: string) => text }, setStatus() {}, notify(message: string) { notices.push(message); },
       custom: async () => ({ action: reviewAction, ...(options.role ? { role: options.role } : {}) }) },
@@ -52,6 +55,10 @@ function harness(options: { reviewAction?: string; role?: string } = {}) {
   const activated: string[] = [];
   const roles = {
     activateTemporary: async () => async () => {}, cycleOrder: () => ["default"], resolve: () => undefined,
+    activateTemporaryWithResult: async (role: string) => {
+      activated.push(role);
+      return { outcome: "applied", restore: async () => { activated.push("restore:" + role); } };
+    },
     activate: async (role: string) => { activated.push(role); return true; }
   } as unknown as ModelRoleManager;
   const todos = new TodoStore(() => {});
@@ -60,7 +67,7 @@ function harness(options: { reviewAction?: string; role?: string } = {}) {
   const dir = planDirectory("session-1", root);
   const writePlan = (name: string, text: string) => { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, name), text); return join(dir, name); };
   const submit = (path: string) => tools.get(PLAN_SUBMIT_TOOL)!.execute("id", { path }, undefined, undefined, ctx);
-  return { events, commands, ctx, sent, notices, entries, todos, plan, dir, writePlan, submit, activated, cwd,
+  return { pi, roles, events, commands, ctx, sent, notices, entries, todos, plan, dir, writePlan, submit, activated, cwd,
     active: () => active, setBranch: (next: unknown[]) => { branch = next; },
     compact: () => compactOptions, setReviewAction: (action: string) => { reviewAction = action; } };
 }
@@ -85,7 +92,7 @@ test("plan blocks unknown tools, shell mutations and writes outside the plan dir
   assert.deepEqual(h.active(), ["read", "bash", "write", "edit", "jar_ask", "remote_get"], "the plan-only submit tool leaves with plan mode");
 });
 
-test("symlinks cannot escape the plan directory", () => {
+test("symlinks cannot escape the plan directory", { skip: process.platform === "win32" }, () => {
   const dir = mkdtempSync(join(root, "links-"));
   const outside = mkdtempSync(join(root, "outside-"));
   symlinkSync(outside, join(dir, "out"));
@@ -116,6 +123,91 @@ test("submit validates structure, then review approval seeds todos and sends the
   assert.deepEqual(h.todos.all().map((item) => item.title), ["Register the hello command", "Add a test"]);
   assert.equal(h.plan.isEnabled(), false);
   assert.ok(h.active().includes("remote_get"));
+});
+
+test("reviewing an actual mixed plan starts a scoped goal, not a scratch-only follow-up", async () => {
+  const h = harness({ reviewAction: "implement" });
+  const goals = new GoalStore(() => {});
+  const loop = new GoalLoop(h.pi, { goals: () => goals, todos: () => h.todos, roles: h.roles, planActive: () => h.plan.isEnabled() });
+  h.plan.setOnApproved((ctx, title, text, steps) => loop.start(ctx, title, steps, text));
+  // An existing full scratch list cannot stop or reseed a managed plan.
+  for (let i = 0; i < 50; i++) assert.ok(h.todos.add("Scratch " + i));
+  await h.commands.get("plan")!("", h.ctx);
+  const doc = GOOD_PLAN.replace("1. Register the hello command", "1. P0: Implement").replace("2. Add a test", "- P1: Integration\n- P2: Documentation");
+  assert.equal((await h.submit(h.writePlan("all-phases.md", doc))).terminate, true);
+  await h.events.get("agent_settled")!({}, h.ctx);
+  assert.equal(h.plan.isEnabled(), false);
+  assert.deepEqual(h.sent.map(({ text }) => text), [`[PI-JAR GOAL ${goals.current()!.id}] Work toward the active goal: Add hello command`]);
+  assert.deepEqual(goals.current()?.requirements?.map(({ id, text }) => [id, text]), [
+    ["R1", "P0: Implement"], ["R2", "P1: Integration"], ["R3", "P2: Documentation"]
+  ]);
+  assert.equal(goals.current()?.approvedPlan, doc.trim());
+  assert.equal(h.todos.all().length, 50);
+  assert.ok(h.todos.all().every((item) => item.title.startsWith("Scratch ")));
+  assert.equal(h.todos.write([]), undefined);
+  assert.equal(goals.current()?.requirements?.length, 3);
+});
+
+test("failed managed handoff restores plan mode and does not activate the chosen role", async () => {
+  const h = harness({ reviewAction: "compact", role: "slow" });
+  const goals = new GoalStore(() => { throw new Error("journal unavailable"); });
+  const loop = new GoalLoop(h.pi, { goals: () => goals, todos: () => h.todos, roles: h.roles, planActive: () => h.plan.isEnabled() });
+  h.plan.setOnApproved((ctx, title, text, steps) => loop.start(ctx, title, steps, text));
+  await h.commands.get("plan")!("", h.ctx);
+  await h.submit(h.writePlan("failed-plan.md", GOOD_PLAN));
+  const started = await (h.plan as unknown as { implement: (ctx: ExtensionContext, role: string) => Promise<boolean> }).implement(h.ctx, "slow");
+  assert.equal(started, false);
+  assert.equal(h.plan.isEnabled(), true);
+  assert.deepEqual(h.activated, ["slow", "restore:slow"]);
+  assert.deepEqual(h.sent, []);
+  assert.ok(h.notices.some((message) => message.includes("Plan remains available")));
+});
+
+test("selected role activation failure does not dispatch the managed goal", async () => {
+  const h = harness();
+  const goals = new GoalStore(() => {});
+  const loop = new GoalLoop(h.pi, { goals: () => goals, todos: () => h.todos, roles: h.roles, planActive: () => h.plan.isEnabled() });
+  h.plan.setOnApproved((ctx, title, text, steps) => loop.start(ctx, title, steps, text));
+  await h.commands.get("plan")!("", h.ctx);
+  await h.submit(h.writePlan("role-plan.md", GOOD_PLAN));
+  h.roles.activateTemporaryWithResult = async () => { throw new Error("role failed"); };
+  const started = await (h.plan as unknown as { implement: (ctx: ExtensionContext, role: string) => Promise<boolean> }).implement(h.ctx, "slow");
+  assert.equal(started, false);
+  assert.equal(h.plan.isEnabled(), true);
+  assert.equal(goals.current(), undefined);
+  assert.deepEqual(h.sent, []);
+});
+
+test("pending messages or rejected dispatch restore the managed plan review", async () => {
+  for (const failure of ["pending", "dispatch"]) {
+    const h = harness();
+    const goals = new GoalStore(() => {});
+    const loop = new GoalLoop(h.pi, { goals: () => goals, todos: () => h.todos, roles: h.roles, planActive: () => h.plan.isEnabled() });
+    h.plan.setOnApproved((ctx, title, text, steps) => loop.start(ctx, title, steps, text));
+    await h.commands.get("plan")!("", h.ctx);
+    await h.submit(h.writePlan("blocked-plan.md", GOOD_PLAN));
+    if (failure === "pending") h.ctx.hasPendingMessages = () => true;
+    else h.pi.sendMessage = () => { throw new Error("dispatch rejected"); };
+    const started = await (h.plan as unknown as { implement: (ctx: ExtensionContext) => Promise<boolean> }).implement(h.ctx);
+    assert.equal(started, false, failure);
+    assert.equal(h.plan.isEnabled(), true, failure);
+    if (failure === "dispatch") assert.equal(goals.current()?.status, "paused");
+  }
+});
+
+test("compact-then-implement retains the plan if the goal handoff fails", async () => {
+  const h = harness({ reviewAction: "compact" });
+  const goals = new GoalStore(() => { throw new Error("journal unavailable"); });
+  const loop = new GoalLoop(h.pi, { goals: () => goals, todos: () => h.todos, roles: h.roles, planActive: () => h.plan.isEnabled() });
+  h.plan.setOnApproved((ctx, title, text, steps) => loop.start(ctx, title, steps, text));
+  await h.commands.get("plan")!("", h.ctx);
+  await h.submit(h.writePlan("compact-failure.md", GOOD_PLAN));
+  await h.events.get("agent_settled")!({}, h.ctx);
+  h.compact()!.onComplete();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(h.plan.isEnabled(), true);
+  assert.deepEqual(h.sent, []);
+  assert.ok(h.notices.some((message) => message.includes("Plan remains available")));
 });
 
 test("chosen continuation role activates after approval", async () => {
@@ -213,7 +305,7 @@ test("plan context projection sends identical context once and keeps sent remind
   assert.deepEqual(inactive.messages.map((item: any) => item.content), ["normal"]);
 });
 
-test("plan mode refuses a planted symlink as its plan directory", async () => {
+test("plan mode refuses a planted symlink as its plan directory", { skip: process.platform === "win32" }, async () => {
   const base = mkdtempSync(join(root, "planted-"));
   const elsewhere = mkdtempSync(join(root, "elsewhere-"));
   mkdirSync(join(base, "pi-jar", "plans"), { recursive: true });

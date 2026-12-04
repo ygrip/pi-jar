@@ -30,6 +30,7 @@ export function commitPrompt(stat: string, diff: string, log: string, hint: stri
 /** `/jar commit [note]`: draft a message for the staged changes with the commit role, review it, commit. Never pushes. */
 export async function jarCommit(_pi: ExtensionAPI, ctx: ExtensionContext, roles: ModelRoleManager, usage: SideUsage | undefined, hint = ""): Promise<void> {
   if (!ctx.hasUI) { ctx.ui.notify("/jar commit needs the interactive UI to review the message", "warning"); return; }
+  const usageSink = usage?.scoped(ctx);
   const git = async (...args: string[]) => (await runProcess(process.env.PI_JAR_GIT_PATH?.trim() || "git", args, {
     cwd: ctx.cwd, signal: ctx.signal, timeoutMs: 20_000, maxOutputBytes: 64 * 1024 * 1024
   })).toString("utf8");
@@ -45,7 +46,7 @@ export async function jarCommit(_pi: ExtensionAPI, ctx: ExtensionContext, roles:
     }
     const [diff, log] = await Promise.all([git("diff", "--cached", "--no-color"), git("log", "-n", "8", "--oneline").catch(() => "")]);
     ctx.ui.notify("Drafting a commit message…", "info");
-    const answer = await askRole(ctx, roles, usage, "commit", COMMIT_SYSTEM, commitPrompt(stat, diff, log, hint), ctx.signal);
+    const answer = await askRole(ctx, roles, usageSink, "commit", COMMIT_SYSTEM, commitPrompt(stat, diff, log, hint), ctx.signal);
     const message = cleanCommitMessage(await ctx.ui.editor(`Commit message · ${answer.model} · save to commit, empty to cancel`, cleanCommitMessage(answer.text)) ?? "");
     if (!message) { ctx.ui.notify("Commit cancelled", "info"); return; }
     const dir = mkdtempSync(join(tmpdir(), "pi-jar-commit-"));

@@ -111,7 +111,7 @@ const sameLines = (a: readonly string[], b: readonly string[]) => {
 };
 
 /** Frame a real editor without changing its keyboard, history or autocomplete implementation. */
-export function roundedInput(lines: string[], width: number, focused: boolean, theme: EditorTheme, focusPaint?: (text: string) => string,
+export function roundedInput(lines: readonly string[], width: number, focused: boolean, theme: EditorTheme, focusPaint?: (text: string) => string,
   icon = composerIcon("idle"), session = "", options: RoundedInputOptions = {}): string[] {
   if (width < 8 || lines.length < 2) return lines.map((line) => truncateToWidth(line, Math.max(0, width)));
   const border = focused && focusPaint ? focusPaint : theme.borderColor;

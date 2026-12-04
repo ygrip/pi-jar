@@ -1,4 +1,5 @@
 import type { Quota, QuotaWindow } from "./quota.ts";
+import { nativeSideCalls } from "./usage.ts";
 import type { SideCall } from "./side-model.ts";
 import { bar, duration, money, row, tokens, type Paint } from "./panel.ts";
 
@@ -15,7 +16,7 @@ function add(target: ModelUsage, usage: { input?: number; output?: number; cache
   target.cacheWrite += num(usage.cacheWrite); target.cost += num(usage.cost); target.calls++;
 }
 
-/** Session totals from the active branch plus pi-jar's own side calls (advisor, commit, ...). */
+/** Session totals from the active branch including native usage and older-runtime side calls (advisor, commit, ...). */
 export function collectUsage(entries: readonly Entry[], side: readonly SideCall[]): UsageStats {
   const models = new Map<string, ModelUsage>();
   const sideModels = new Map<string, ModelUsage>();
@@ -35,7 +36,7 @@ export function collectUsage(entries: readonly Entry[], side: readonly SideCall[
     add(models.get(label) ?? models.set(label, empty(label)).get(label)!, usage);
     add(total, usage);
   }
-  for (const call of side) {
+  for (const call of [...nativeSideCalls(entries), ...side]) {
     const label = `${call.role} → ${call.model}`;
     add(sideModels.get(label) ?? sideModels.set(label, empty(label)).get(label)!, call);
     add(total, call);

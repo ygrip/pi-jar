@@ -6,6 +6,7 @@ import { openPanel, type Paint, type PanelTab } from "./panel.ts";
 import type { Quota } from "./quota.ts";
 import type { AccountQuota } from "./usage-view.ts";
 import type { SideUsage } from "./side-model.ts";
+import { nativeSideCalls } from "./usage.ts";
 import { collectUsage, usageLines } from "./usage-view.ts";
 import { sessionBranch } from "./session-branch.ts";
 import { auditSession, tokenAuditLines } from "./token-audit.ts";
@@ -70,7 +71,7 @@ export function registerInfoPanels(pi: ExtensionAPI, deps: InfoPanelDeps): { ope
     let context: ReturnType<typeof contextFor> | undefined;
     let audit: ReturnType<typeof auditSession> | undefined;
     const sideTotals = () => {
-      const calls = deps.side.all();
+      const calls = [...nativeSideCalls(sessionBranch(ctx)), ...deps.side.all()];
       return { calls: calls.length, cost: calls.reduce((sum, call) => sum + call.cost, 0) };
     };
     const breakTotals = (state: CacheBreakState) => {

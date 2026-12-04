@@ -4,6 +4,8 @@ export interface WorkflowMessageRule {
   keep: boolean;
   /** Drop a message whose content repeats the previously kept one of the same type. */
   dedupe?: boolean;
+  /** Retain only messages owned by the current workflow instance. */
+  keepMessage?: (message: unknown) => boolean;
 }
 
 /**
@@ -22,7 +24,7 @@ export function projectWorkflowMessages<T>(messages: T[], rules: Readonly<Record
     const rule = type === undefined ? undefined : rules[type];
     let keep = true;
     if (rule) {
-      if (!rule.keep) keep = false;
+      if (!rule.keep || (rule.keepMessage && !rule.keepMessage(message))) keep = false;
       else if (rule.dedupe) {
         const raw = (message as { content?: unknown }).content;
         const content = typeof raw === "string" ? raw : JSON.stringify(raw ?? "");

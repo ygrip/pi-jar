@@ -24,3 +24,47 @@ jobs:
         run: npm run check
       - name: Unit and integration tests
         run: npm test
+
+  pi-compatibility:
+    name: Pi ${{ matrix.pi }} / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        pi: ["1.5.0", "1.8.0"]
+        exclude:
+          # The existing verify job already covers the locked Linux 1.5.0 floor.
+          - os: ubuntu-latest
+            pi: "1.5.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts
+      - name: Install the exact Pi 1.8 package set
+        if: matrix.pi == '1.8.0'
+        run: npm install --no-save --package-lock=false --ignore-scripts --no-audit --no-fund @earendil-works/pi-ai@1.8.0 @earendil-works/pi-coding-agent@1.8.0 @earendil-works/pi-tui@1.8.0
+      - name: Verify installed Pi versions
+        shell: bash
+        env:
+          PI_VERSION: ${{ matrix.pi }}
+        run: |
+          node --input-type=module -e 'import {readFileSync} from "node:fs"; for (const name of ["ai", "coding-agent", "tui"]) {const {version}=JSON.parse(readFileSync("node_modules/@earendil-works/pi-"+name+"/package.json", "utf8")); if(version!==process.env.PI_VERSION) throw new Error(name + ": expected " + process.env.PI_VERSION + ", got " + version); console.log(name + ": " + version);}'
+      - name: Typecheck
+        run: npm run check
+      - name: Full suite on Linux
+        if: runner.os == 'Linux'
+        run: npm test
+      - name: Goal, plan, and Pi compatibility tests on every matrix version
+        run: >-
+          node --experimental-strip-types --test
+          tests/goals.test.ts tests/plan-mode.test.ts tests/plan-approval.test.ts
+          tests/plan-utils.test.ts tests/goal-verify.test.ts tests/pi-compat.test.ts
+      - name: Native background shell and platform tests
+        if: runner.os != 'Linux'
+        run: node --experimental-strip-types --test tests/shells.test.ts tests/shell-platform.test.ts

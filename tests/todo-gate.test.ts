@@ -31,3 +31,9 @@ test("no nudge when done, parent-only open, suspended, aborted or already contin
   assert.equal(fixture([todo("a", "pending")])("agent_before_settle", { outcome: "aborted" }), undefined);
   assert.equal(fixture([todo("a", "pending")])("agent_before_settle", { ...done, continue: true }), undefined);
 });
+
+test("an assistant-final preview can continue after the todo draft is attached", () => {
+  const result = fixture([todo("todo", "pending")])("agent_before_settle", { outcome: "completed", context: { canContinue: false } });
+  assert.equal(result?.continue, true);
+  assert.equal(result?.entries[0]?.type, "custom_message");
+});
