@@ -46,7 +46,7 @@ export function resolveShellLaunch(command: string, shellPath?: string, platform
     // Windows PowerShell is built into normal Windows installs. Use UTF-16LE EncodedCommand to
     // keep quotes/newlines out of Windows argv reparsing; no cmd.exe and no policy bypass.
     const executable = env.SystemRoot ? env.SystemRoot.replace(/[\\/]$/, "") + "\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" : "powershell.exe";
-    const script = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $ErrorActionPreference = 'Stop'; & {\n" + command + "\n}; if (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }";
+    const script = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; & {\n" + command + "\n}; if (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }";
     const encoded = Buffer.from(script, "utf16le").toString("base64");
     if (encoded.length > 30_000) throw new Error("PowerShell fallback command exceeds the Windows command-line limit; put it in a script");
     return { executable, args: ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],

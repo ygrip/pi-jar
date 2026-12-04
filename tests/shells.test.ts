@@ -305,22 +305,28 @@ const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catc
 
 test("stats report live processes, purpose and retained chars; dispose leaves nothing running", async () => {
   const manager = new ShellManager(() => {});
-  const service = manager.start({ command: "sleep 30 & echo $!; wait", cwd: tmpdir(), name: "dev", watch: "^\\d+$" });
-  const task = manager.start({ command: "printf 'one\\ntwo\\n'", cwd: tmpdir() });
-  await waitFor(() => manager.get(task.id)!.complete === true && manager.output(service.id).length > 0);
-  const descendant = Number(manager.output(service.id, 1)[0]);
-  const stats = manager.stats();
-  assert.deepEqual({ live: stats.live, finished: stats.finished, services: stats.services, budget: stats.budgetChars, oldest: stats.oldestLiveStartedAt },
-    { live: 1, finished: 1, services: 1, budget: 4 * 1024 * 1024, oldest: service.startedAt });
-  assert.deepEqual(stats.jobs, [
-    { id: service.id, name: "dev", status: "running", purpose: "service", pid: service.pid, chars: String(descendant).length },
-    { id: task.id, name: task.name, status: "exited", purpose: "task", chars: 6 }
-  ]);
-  assert.equal(stats.retainedChars, 6 + String(descendant).length);
-  assert.ok(alive(service.pid!) && alive(descendant));
-  manager.dispose();
-  await waitFor(() => !alive(service.pid!) && !alive(descendant));
-  assert.deepEqual([manager.stats().live, manager.stats().retainedChars], [0, 0]);
+  // MSYS Bash exposes its own PID space for $!, so use Node's Win32 PID on Windows.
+  try {
+    const command = process.platform === "win32"
+      ? `node -e 'const c=require("node:child_process").spawn(process.execPath,["-e","setTimeout(() => {}, 30000)"]); console.log(c.pid); setTimeout(() => {}, 30000)'`
+      : "sleep 30 & echo $!; wait";
+    const service = manager.start({ command, cwd: tmpdir(), name: "dev", watch: "^\\d+$" });
+    const task = manager.start({ command: "printf 'one\\ntwo\\n'", cwd: tmpdir() });
+    await waitFor(() => manager.get(task.id)!.complete === true && manager.output(service.id).length > 0);
+    const descendant = Number(manager.output(service.id, 1)[0]);
+    const stats = manager.stats();
+    assert.deepEqual({ live: stats.live, finished: stats.finished, services: stats.services, budget: stats.budgetChars, oldest: stats.oldestLiveStartedAt },
+      { live: 1, finished: 1, services: 1, budget: 4 * 1024 * 1024, oldest: service.startedAt });
+    assert.deepEqual(stats.jobs, [
+      { id: service.id, name: "dev", status: "running", purpose: "service", pid: service.pid, chars: String(descendant).length },
+      { id: task.id, name: task.name, status: "exited", purpose: "task", chars: 6 }
+    ]);
+    assert.equal(stats.retainedChars, 6 + String(descendant).length);
+    assert.ok(alive(service.pid!) && alive(descendant));
+    manager.dispose();
+    await waitFor(() => !alive(service.pid!) && !alive(descendant));
+    assert.deepEqual([manager.stats().live, manager.stats().retainedChars], [0, 0]);
+  } finally { manager.dispose(); }
 });
 
 test("independent stdout and stderr partial lines cannot corrupt each other or readiness", () => {
