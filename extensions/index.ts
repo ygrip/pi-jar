@@ -483,7 +483,10 @@ export default function piJar(pi: ExtensionAPI): void {
     changed: (ctx) => { repaint("goal", "transition"); welcomeTui?.requestRender(); updateTaskWidget(ctx); },
     completed: () => composer.flash("complete", 4000)
   });
-  if (!delegatedChild) goalLoop.register();
+  if (!delegatedChild) {
+    goalLoop.register();
+    planMode.setOnApproved((ctx, title, text, steps) => goalLoop.start(ctx, title, steps, text));
+  }
   if (!delegatedChild) registerTodoGate(pi, {
     todos: () => todos, suspended: () => planMode.isEnabled() || !!goals?.isActive(),
     enabled: () => process.env.PI_JAR_TODO_GATE !== "off"

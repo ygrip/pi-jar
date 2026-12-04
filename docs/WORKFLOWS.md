@@ -45,33 +45,15 @@ State (`pi-jar.plan` entries, v2: `enabled`, `steps`, `text`, `path`, `title`) f
 
 ## Goal mode
 
-### States
+An approved `/plan` starts a bounded goal with the reviewed document and its own stable requirements (`R1`, `R2`, …). `/goal <outcome>` seeds one requirement with the full objective; use a reviewed plan for multiple requirements. Goals accept up to 1024 characters and reject oversized input. The footer intentionally uses a shorter preview; `/goal status` displays the full text and scope. `jar_todo` remains scratch space and cannot satisfy, erase, or rewrite these requirements.
 
-```text
-            /goal <text>
-                 │
-                 ▼
-   ┌──────── active ────────┐
-   │   phase: implement      │◀─── auditor added tasks
-   │     │ all tasks done    │
-   │     ▼                   │
-   │   phase: audit ─────────┼──▶ jar_goal complete (evidence) ──▶ complete
-   └──┬──────────────────────┘
-      │ Esc / error / plan mode / jar_goal block / round budget
-      ▼
-    paused ──/goal resume──▶ active
-    /goal clear ──▶ (dropped)
-```
+- **Implement:** call `jar_goal ready` for each implemented requirement. It means ready to audit, not verified.
+- **Approve checks:** while idle, use `/goal check R1 ["npm","test"]` to approve a fixed executable and arguments for the requirement. Repeat for each requirement. This human authorization is stored in the goal journal and reused on resume; don't put secrets in argv. Choose a check that actually exercises its requirement. Set up dependencies as part of your approved check if necessary.
+- **Audit:** the model can inspect with `read`, `grep`, `find`, `ls` and use scoped `jar_goal` actions, but cannot invoke shell, delegation, writes, or unknown tools. `jar_goal verify` runs only the approved argv, without a shell, with bounded time/output and a clean Git HEAD checked out in a disposable detached worktree. The check is isolated from normal checkout writes, **not** an OS security sandbox: approve only trusted commands and repository code. Verification is currently POSIX-only and does not auto-commit changes. A failed or stale check cannot be reported as passed.
+- **Completion:** `jar_goal complete` accepts only the current receipt IDs, one per requirement, all bound to the same current clean commit. If a check is missing or a clean commit isn't available, the agent must report the blocker. An audit gap opens the original requirement (and may add a new one) while the rest of that audit invocation stays read-only.
+- **Resume:** `/goal resume` works for a paused or reopened idle goal and avoids issuing another request while Pi is busy or a goal continuation is queued. No continuation on abort, persistence failure, or a Pi boundary that cannot continue. The round cap defaults to eight per user message. Role diagnostics show the actual provider/model/effort and when a configured route fell back or was unavailable.
 
-### Rules
-
-- **Round budget:** each automatic continuation is a round (`round n/max`, default 8). A real user message resets it. Reaching the limit pauses the goal.
-- **Task gate:** with no open task, `write`/`edit` are blocked, and so are shell commands that are not on the read-only allowlist during the implement phase. During the audit, edits are blocked but verification commands are allowed.
-- **Roles per round:** implement rounds run on the `implement` role and the audit round on `advisor` (each only if assigned). The previous model and effort are restored when the run settles.
-- **Completion:** `jar_goal complete` requires the audit phase, no open tasks, and non-empty evidence. It ends the turn, records the evidence, and Ember shows `(★ᴗ★)`.
-- **Context hygiene:** repeated identical goal context is sent once, and goal prompts already sent are never removed from the middle of the prompt while the goal runs, so any provider's prefix cache (Anthropic, OpenAI, Gemini, Bedrock, …) keeps hitting. A completed goal drops them all.
-
-Goal events (`pi-jar.goal`, v2: `set`, `status`, `round`) are append-only session entries; v1 `set`/`clear` still replay.
+The goal journal replays scoped state, approved checks, and commit receipts independent of the scratch checklist. Older session entries remain readable, but when resumed they start from the objective as an unverified requirement.
 
 ## Model roles
 

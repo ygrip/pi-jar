@@ -81,6 +81,7 @@ export class PlanMode {
   private executionRestore: (() => Promise<void>) | undefined;
   private executionRunning = false;
   private restoreRole: (() => Promise<void>) | undefined;
+  private onApproved: ((ctx: ExtensionContext, title: string, text: string, steps: readonly string[]) => Promise<void>) | undefined;
   private onEnter: ((ctx: ExtensionContext) => void) | undefined;
   private readonly pi: ExtensionAPI;
   private readonly todos: () => TodoStore | undefined;
@@ -103,6 +104,9 @@ export class PlanMode {
     return { enabled: this.enabled, ...(this.planTitle ? { title: this.planTitle } : {}), steps: this.steps.length };
   }
   /** Called when plan mode starts, so goal automation can pause. */
+  setOnApproved(callback: (ctx: ExtensionContext, title: string, text: string, steps: readonly string[]) => Promise<void>): void {
+    this.onApproved = callback;
+  }
   setOnEnter(handler: (ctx: ExtensionContext) => void): void { this.onEnter = handler; }
 
   private persist(): void {
@@ -206,7 +210,11 @@ export class PlanMode {
     await this.leave(ctx);
     // A role picked in the plan view sticks; otherwise the run uses `implement` and then returns.
     if (role) await this.roles.activate(role, ctx, true);
-    else if (this.roles.resolve("implement")) this.executionRestore = await this.roles.activateTemporary("implement", ctx);
+    else if (!this.onApproved && this.roles.resolve("implement")) this.executionRestore = await this.roles.activateTemporary("implement", ctx);
+    if (this.onApproved) {
+      await this.onApproved(ctx, this.planTitle ?? "Implement the approved plan", this.planText || planTextFromSteps(this.steps), this.steps);
+      return true;
+    }
     this.pi.sendUserMessage(this.executeMessage(), { deliverAs: "followUp" });
     return true;
   }
