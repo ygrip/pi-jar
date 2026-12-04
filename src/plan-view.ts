@@ -55,7 +55,7 @@ export async function openPlanView(ctx: ExtensionContext, input: PlanViewInput):
     let tocScroll = 0;
     let width = 80;
     let bodyRows = 0;
-    let rendered: { key: string; lines: string[] } | undefined;
+    let rendered: { key: string; lines: readonly string[] } | undefined;
     let layout = { top: 1, rows: 0, leftWidth: 0, bodyX: 2, footerTop: 0 };
     const finish = (value: PlanViewAction) => done({ action: value, ...(roleChoices[role] !== "current" ? { role: roleChoices[role] } : {}) });
     const body = (bodyWidth: number) => {

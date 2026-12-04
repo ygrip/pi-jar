@@ -42,7 +42,8 @@ function harness(options: { reviewAction?: string; role?: string } = {}) {
     getAllTools: () => ["read", "bash", "write", "edit", "jar_ask", "remote_get", PLAN_SUBMIT_TOOL].map((name) => ({ name })),
     setActiveTools(names: string[]) { active = [...names]; },
     appendEntry(_type: string, data: unknown) { entries.push(data); },
-    sendUserMessage(text: string, opts?: { deliverAs?: string }) { sent.push({ text, options: opts }); }
+    sendUserMessage(text: string, opts?: { deliverAs?: string }) { sent.push({ text, options: opts }); },
+    sendMessage(message: { content: string }, opts?: { deliverAs?: string }) { sent.push({ text: message.content, options: opts }); }
   } as unknown as ExtensionAPI;
   const ctx = {
     hasUI: true, mode: "tui", cwd, isIdle: () => true, hasPendingMessages: () => false,
@@ -125,6 +126,8 @@ test("reviewing an actual mixed plan starts a scoped goal, not a scratch-only fo
   const goals = new GoalStore(() => {});
   const loop = new GoalLoop(h.pi, { goals: () => goals, todos: () => h.todos, roles: h.roles, planActive: () => h.plan.isEnabled() });
   h.plan.setOnApproved((ctx, title, text, steps) => loop.start(ctx, title, steps, text));
+  // An existing full scratch list cannot stop or reseed a managed plan.
+  for (let i = 0; i < 50; i++) assert.ok(h.todos.add("Scratch " + i));
   await h.commands.get("plan")!("", h.ctx);
   const doc = GOOD_PLAN.replace("1. Register the hello command", "1. P0: Implement").replace("2. Add a test", "- P1: Integration\n- P2: Documentation");
   assert.equal((await h.submit(h.writePlan("all-phases.md", doc))).terminate, true);
@@ -135,6 +138,8 @@ test("reviewing an actual mixed plan starts a scoped goal, not a scratch-only fo
     ["R1", "P0: Implement"], ["R2", "P1: Integration"], ["R3", "P2: Documentation"]
   ]);
   assert.equal(goals.current()?.approvedPlan, doc.trim());
+  assert.equal(h.todos.all().length, 50);
+  assert.ok(h.todos.all().every((item) => item.title.startsWith("Scratch ")));
   assert.equal(h.todos.write([]), undefined);
   assert.equal(goals.current()?.requirements?.length, 3);
 });

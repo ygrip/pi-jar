@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { signalProcessTree } from "./async-process.ts";
+import { resolveShellLaunch } from "./shell-platform.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
@@ -24,6 +25,9 @@ const MAX_TOOL_OUTPUT_CHARS = 32 * 1024;
 const COMPACT_TAIL_CHARS = MAX_TOOL_OUTPUT_CHARS;
 const MAX_OUTPUT_LINES = 400;
 const KILL_GRACE_MS = 3000;
+const EXIT_DRAIN_MS = 250;
+const MAX_COMMAND_CHARS = 30_000;
+const MAX_RUNTIME_MS = 86_400_000;
 /** start waits this long by default, so a quick job returns its result in one call instead of start → wait → output. */
 const QUICK_START_WAIT_MS = 1500;
 /** Trim 1/16 below a cap so a chatty job does not re-trim on every following line. */
@@ -53,8 +57,8 @@ export interface ShellJob {
   dropped: number;
 }
 export type ShellEvent = { kind: "match" | "exit"; job: ShellJob };
-export interface StartOptions { command: string; cwd: string; name?: string; watch?: string; notify?: boolean; purpose?: "task" | "service" }
-export interface ShellManagerOptions { budgetChars?: number; liveTailChars?: number }
+export interface StartOptions { command: string; cwd: string; name?: string; watch?: string; notify?: boolean; purpose?: "task" | "service"; timeoutMs?: number; shellPath?: string }
+export interface ShellManagerOptions { budgetChars?: number; liveTailChars?: number; resolveLaunch?: typeof resolveShellLaunch }
 /** One caller read: `missed` lines were trimmed before they were read, `skipped` unread lines
  * were retained but fell outside the requested line limit. */
 export interface ShellRead { lines: string[]; missed: number; skipped: number }
@@ -73,18 +77,24 @@ export interface ShellStats {
 
 const ANSI = /\x1b\][^\x07]*(?:\x07|\x1b\\)?|\x1b\[[0-?]*[ -/]*[@-~]|\x1b./g;
 
+type Stream = "stdout" | "stderr";
+interface PartialLine { text: string; read: number; order: number }
+const STREAMS = ["stdout", "stderr"] as const;
+const sanitize = (raw: string) => raw.replace(ANSI, "").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "").slice(0, MAX_LINE_CHARS);
+
 interface ShellEntry {
   job: ShellJob;
   child?: ChildProcess;
   pattern?: RegExp;
-  partial: string;
+  partials: Record<Stream, PartialLine>;
+  outputOrder: number;
+  leaderExited?: boolean;
+  deadline?: ReturnType<typeof setTimeout>;
   /** Retained line characters, maintained incrementally with the manager total. */
   chars: number;
   /** Absolute index (`dropped` + offset) of the first line the agent has not read. Absolute, so
    * trimming never invalidates it; a cursor below `dropped` means trimmed lines went unread. */
   cursor: number;
-  /** Length of the unterminated `partial` already shown; reset once that line is committed. */
-  partialRead: number;
   timer?: ReturnType<typeof setTimeout>;
   closeTimer?: ReturnType<typeof setTimeout>;
   finished?: boolean;
@@ -103,10 +113,12 @@ export class ShellManager {
   private readonly liveTailChars: number;
   private readonly onEvent: (event: ShellEvent) => void;
   private readonly spawnShell: typeof spawn;
+  private readonly resolveLaunch: typeof resolveShellLaunch;
   onChange?: () => void;
   constructor(onEvent: (event: ShellEvent) => void, spawnShell: typeof spawn = spawn, options: ShellManagerOptions = {}) {
     this.onEvent = onEvent;
     this.spawnShell = spawnShell;
+    this.resolveLaunch = options.resolveLaunch ?? resolveShellLaunch;
     this.budgetChars = Math.max(1, Math.floor(options.budgetChars ?? DEFAULT_BUDGET_CHARS));
     this.liveTailChars = Math.max(0, Math.floor(options.liveTailChars ?? DEFAULT_LIVE_TAIL_CHARS));
   }
@@ -179,7 +191,14 @@ export class ShellManager {
     if (this.disposed) throw new Error("shell session disposed");
     const command = options.command.trim();
     if (!command) throw new Error("command is required");
-    if (this.running() >= MAX_RUNNING_SHELLS) throw new Error(`at most ${MAX_RUNNING_SHELLS} shells can run at once; kill one first`);
+    if (command.length > MAX_COMMAND_CHARS || command.includes("\0")) throw new Error("command is too long or contains NUL; put long commands in a script");
+    if (options.timeoutMs !== undefined && (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1 || options.timeoutMs > MAX_RUNTIME_MS)) {
+      throw new Error("timeoutMs must be a whole number from 1 to 86400000");
+    }
+    if ([...this.jobs.values()].filter((entry) => !entry.finished).length >= MAX_RUNNING_SHELLS) {
+      throw new Error(`at most ${MAX_RUNNING_SHELLS} shells can be active at once; wait for a job to finish stopping or draining`);
+    }
+    const launch = this.resolveLaunch(command, options.shellPath);
     let pattern: RegExp | undefined;
     if (options.watch) {
       if (options.watch.length > 200) throw new Error("watch pattern is too long");
@@ -189,67 +208,101 @@ export class ShellManager {
     const id = "s" + this.next++;
     const job: ShellJob = { id, name: cleanText(options.name || command, 40), command, cwd: options.cwd, startedAt: Date.now(), status: "running",
       notify: options.notify ?? true, complete: false, purpose: options.purpose ?? (options.watch ? "service" : "task"), lines: [], dropped: 0, ...(options.watch ? { watch: options.watch } : {}) };
-    const entry: ShellEntry = { job, partial: "", chars: 0, cursor: 0, partialRead: 0, ...(pattern ? { pattern } : {}) };
+    const partial = (): PartialLine => ({ text: "", read: 0, order: 0 });
+    const entry: ShellEntry = { job, partials: { stdout: partial(), stderr: partial() }, outputOrder: 0, chars: 0, cursor: 0, ...(pattern ? { pattern } : {}) };
     this.jobs.set(id, entry);
-    // Own process group so kill() stops the whole tree (dev servers spawn children).
-    const child = this.spawnShell("/bin/sh", ["-c", command], { cwd: options.cwd, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"], env: process.env });
+    let child: ChildProcess;
+    try {
+      // POSIX children own their process group; on Windows signalProcessTree uses taskkill /T.
+      child = this.spawnShell(launch.executable, launch.args, { cwd: options.cwd, detached: process.platform !== "win32",
+        windowsHide: true, shell: false, stdio: [launch.input === undefined ? "ignore" : "pipe", "pipe", "pipe"], env: launch.env });
+    } catch (error) {
+      this.fail(entry, error);
+      return { ...job, lines: [] };
+    }
     entry.child = child;
     if (child.pid !== undefined) job.pid = child.pid;
-    const receive = (chunk: Buffer | string) => { if (!entry.finished) this.receive(entry, String(chunk)); };
-    child.stdout?.setEncoding?.("utf8");
-    child.stderr?.setEncoding?.("utf8");
-    child.stdout?.on("data", receive);
-    child.stderr?.on("data", receive);
-    child.on("error", (error) => {
-      if (job.status !== "running") return;
-      job.status = "failed";
-      job.error = error.message;
-      job.endedAt = Date.now();
-      this.finish(entry);
-    });
+    for (const stream of STREAMS) {
+      child[stream]?.setEncoding?.("utf8");
+      child[stream]?.on("data", (chunk: Buffer | string) => {
+        if (!entry.finished) this.receive(entry, stream, String(chunk));
+      });
+      child[stream]?.on("error", (error: Error) => this.fail(entry, error));
+    }
+    child.on("error", (error) => this.fail(entry, error));
     const complete = (code: number | null, signal: NodeJS.Signals | null) => {
       if (entry.finished) return;
-      if (entry.partial) { this.push(entry, entry.partial); entry.partial = ""; }
       if (job.status === "running") job.status = "exited";
       job.exitCode = code;
       job.signal = signal;
-      job.endedAt ??= Date.now();
       this.finish(entry);
     };
     child.once("close", complete);
     child.once("exit", (code, signal) => {
       if (entry.finished) return;
+      entry.leaderExited = true;
+      clearTimeout(entry.deadline);
       if (job.status === "running") job.status = "exited";
       job.exitCode = code;
       job.signal = signal;
       job.endedAt ??= Date.now();
-      // Grandchildren may keep stdio open after the shell exits. Drain briefly, then reclaim
-      // the entire group and emit exactly one terminal event even if close never arrives.
-      entry.closeTimer = setTimeout(() => {
-        signalProcessTree(child);
-        child.stdout?.destroy?.();
-        child.stderr?.destroy?.();
-        complete(code, signal);
-      }, 250);
-      entry.closeTimer.unref();
+      // Closing inherited pipes is bounded even when descendants outlive the leader.
+      entry.closeTimer = setTimeout(() => complete(code, signal), EXIT_DRAIN_MS);
+      entry.closeTimer.unref?.();
     });
+    if (options.timeoutMs !== undefined) {
+      const timeoutMs = options.timeoutMs;
+      entry.deadline = setTimeout(() => {
+        if (entry.finished || job.status !== "running") return;
+        job.status = "failed";
+        job.error = `timed out after ${timeoutMs}ms`;
+        this.stop(entry);
+      }, timeoutMs);
+      entry.deadline.unref?.();
+    }
+    if (launch.input !== undefined) {
+      if (!child.stdin) this.fail(entry, new Error("shell stdin unavailable"));
+      else {
+        child.stdin.on("error", (error: Error) => this.fail(entry, error));
+        child.stdin.end(launch.input);
+      }
+    }
     this.onChange?.();
     return { ...job, lines: [] };
   }
 
-  private receive(entry: ShellEntry, text: string): void {
-    const parts = (entry.partial + text.replace(/\r\n/g, "\n")).split("\n");
-    entry.partial = parts.pop() ?? "";
-    // A committed line repeats any prefix shown as partial; the new partial is unread.
-    if (parts.length) entry.partialRead = 0;
-    if (entry.partial.length > MAX_LINE_CHARS) { this.push(entry, entry.partial); entry.partial = ""; entry.partialRead = 0; }
-    for (const line of parts) this.push(entry, line);
+  private receive(entry: ShellEntry, stream: Stream, text: string): void {
+    const line = entry.partials[stream];
+    const parts = (line.text + text).split("\n");
+    line.text = parts.pop() ?? "";
+    line.order = ++entry.outputOrder;
+    if (parts.length) line.read = 0;
+    for (const part of parts) this.push(entry, part);
+    if (line.text.length > MAX_LINE_CHARS) {
+      this.push(entry, line.text);
+      line.text = "";
+      line.read = 0;
+    }
+  }
+
+  private partialLines(entry: ShellEntry, unread = false): string[] {
+    return STREAMS.map((stream) => entry.partials[stream])
+      .filter((line) => line.text.length > (unread ? line.read : 0))
+      .sort((a, b) => a.order - b.order)
+      .map((line) => sanitize(line.text));
+  }
+
+  private fail(entry: ShellEntry, error: unknown): void {
+    if (entry.finished || entry.job.status !== "running") return;
+    entry.job.status = "failed";
+    entry.job.error = cleanText(error instanceof Error ? error.message : String(error), 360);
+    this.finish(entry);
   }
 
   private push(entry: ShellEntry, raw: string): void {
     // Disposed jobs are forgotten while their trees wind down; late output must not be counted.
     if (this.disposed) return;
-    const line = raw.replace(ANSI, "").replace(/\r/g, "").slice(0, MAX_LINE_CHARS);
+    const line = sanitize(raw);
     const { job } = entry;
     job.lines.push(line);
     entry.chars += line.length;
@@ -258,7 +311,7 @@ export class ShellManager {
     // not quietly reserve several MiB forever just because it has not reached MAX_LINES yet.
     if (job.lines.length > MAX_LINES + LINE_PRUNE_BATCH || entry.chars > MAX_RETAINED_CHARS) this.trim(entry, slack(MAX_RETAINED_CHARS), MAX_LINES);
     if (this.retained > this.budgetChars) this.enforceBudget();
-    if (entry.pattern && !job.matched && entry.pattern.test(line)) {
+    if (entry.pattern && job.matched === undefined && entry.pattern.test(line)) {
       job.matched = line;
       this.emitEvent("match", job);
     }
@@ -303,11 +356,15 @@ export class ShellManager {
   private finish(entry: ShellEntry): void {
     if (entry.finished) return;
     entry.finished = true;
+    for (const line of this.partialLines(entry)) this.push(entry, line);
+    for (const name of STREAMS) { entry.partials[name].text = ""; entry.partials[name].read = 0; }
     entry.job.complete = true;
     entry.job.endedAt ??= Date.now();
     clearTimeout(entry.timer);
     clearTimeout(entry.closeTimer);
-    if (entry.child) signalProcessTree(entry.child);
+    clearTimeout(entry.deadline);
+    if (entry.child && (process.platform !== "win32" || !entry.leaderExited)) signalProcessTree(entry.child);
+    entry.child?.stdin?.destroy?.();
     entry.child?.stdout?.destroy?.();
     entry.child?.stderr?.destroy?.();
     this.emitEvent("exit", entry.job);
@@ -320,9 +377,8 @@ export class ShellManager {
     const entry = this.jobs.get(id);
     if (!entry) throw new Error("no shell " + id);
     const limit = Math.max(1, Math.min(MAX_OUTPUT_LINES, Math.floor(count)));
-    if (!entry.partial) return entry.job.lines.slice(-limit);
-    if (limit === 1) return [entry.partial];
-    return [...entry.job.lines.slice(-(limit - 1)), entry.partial];
+    const partials = this.partialLines(entry);
+    return [...entry.job.lines.slice(-limit), ...partials].slice(-limit);
   }
 
   /** The agent's read: lines since its cursor (newest `count` kept), or the trailing window with
@@ -336,15 +392,14 @@ export class ShellManager {
     if (all) result = { lines: this.output(id, count), missed: 0, skipped: 0 };
     else {
       const limit = Math.max(1, Math.min(MAX_OUTPUT_LINES, Math.floor(count)));
-      const partial = entry.partial.length > entry.partialRead;
+      const partials = this.partialLines(entry, true);
       const first = Math.max(0, entry.cursor - job.dropped);
-      const skipped = Math.max(0, job.lines.length - first + (partial ? 1 : 0) - limit);
-      const lines = job.lines.slice(first + skipped);
-      if (partial) lines.push(entry.partial);
+      const skipped = Math.max(0, job.lines.length - first + partials.length - limit);
+      const lines = [...job.lines.slice(first + skipped), ...partials].slice(-limit);
       result = { lines, missed: Math.max(0, job.dropped - entry.cursor), skipped };
     }
     entry.cursor = job.dropped + job.lines.length;
-    entry.partialRead = entry.partial.length;
+    for (const stream of STREAMS) entry.partials[stream].read = entry.partials[stream].text.length;
     return result;
   }
 
@@ -358,13 +413,14 @@ export class ShellManager {
     for (const entry of this.jobs.values()) {
       const { job } = entry;
       const purpose = job.purpose ?? "task";
-      partials += entry.partial.length;
+      const partialChars = STREAMS.reduce((chars, key) => chars + entry.partials[key].text.length, 0);
+      partials += partialChars;
       if (!entry.finished) {
         live++;
         if (purpose === "service") services++;
         if (oldestLiveStartedAt === undefined || job.startedAt < oldestLiveStartedAt) oldestLiveStartedAt = job.startedAt;
       }
-      jobs.push({ id: job.id, name: job.name, status: job.status, purpose, chars: entry.chars + entry.partial.length, ...(!entry.finished && job.pid !== undefined ? { pid: job.pid } : {}) });
+      jobs.push({ id: job.id, name: job.name, status: job.status, purpose, chars: entry.chars + partialChars, ...(!entry.finished && job.pid !== undefined ? { pid: job.pid } : {}) });
     }
     return { live, finished: this.jobs.size - live, retainedChars: this.retained + partials, budgetChars: this.budgetChars, services,
       ...(oldestLiveStartedAt !== undefined ? { oldestLiveStartedAt } : {}), jobs };
@@ -375,17 +431,19 @@ export class ShellManager {
     if (!entry) throw new Error("no shell " + id);
     if (entry.job.status !== "running" || !entry.child) return false;
     entry.job.status = "killed";
-    entry.job.endedAt = Date.now();
+    this.stop(entry);
+    return true;
+  }
+
+  private stop(entry: ShellEntry): void {
+    if (entry.finished || !entry.child) return;
+    clearTimeout(entry.deadline);
     signalProcessTree(entry.child, "SIGTERM");
     entry.timer = setTimeout(() => {
-      signalProcessTree(entry.child!);
-      entry.child?.stdout?.destroy?.();
-      entry.child?.stderr?.destroy?.();
       this.finish(entry);
     }, KILL_GRACE_MS);
     entry.timer.unref?.();
     this.onChange?.();
-    return true;
   }
 
   /** Forget finished jobs beyond the retention limit (oldest first). A killed job still in its
@@ -410,7 +468,7 @@ export class ShellManager {
       if (entry.finished) continue;
       // Running trees get SIGTERM plus the bounded SIGKILL grace. A draining tree (leader gone,
       // descendants holding pipes) is reclaimed now rather than after its drain timer.
-      if (!this.kill(entry.job.id) && entry.job.status !== "killed") this.finish(entry);
+      if (!this.kill(entry.job.id) && !entry.timer) this.finish(entry);
     }
     this.jobs.clear();
     this.retained = 0;
@@ -426,7 +484,7 @@ export const elapsed = (span: { startedAt: number; endedAt?: number }, now = Dat
 export const shellState = (job: ShellMeta | ShellJob) => job.status === "running" ? "running"
   : job.status === "exited" ? `exited ${job.exitCode ?? "?"}${job.complete === false ? " (draining)" : ""}` : job.status === "failed" ? `failed: ${cleanText(job.error ?? "", 60)}` : "killed";
 // Services are labelled so a long-lived process reads as intended, not as a forgotten leftover.
-export const describe = (job: ShellMeta | ShellJob) => `${job.id} · ${job.name} · ${shellState(job)} · ${elapsed(job)}${job.purpose === "service" ? " · service" : ""}${job.watch ? ` · watch /${job.watch}/${job.matched ? " matched" : ""}` : ""}`;
+export const describe = (job: ShellMeta | ShellJob) => `${job.id} · ${job.name} · ${shellState(job)} · ${elapsed(job)}${job.purpose === "service" ? " · service" : ""}${job.watch ? ` · watch /${job.watch}/${job.matched !== undefined ? " matched" : ""}` : ""}`;
 const boundedTail = (lines: readonly string[], limit = MAX_TOOL_OUTPUT_CHARS): string => {
   let size = 0;
   const kept: string[] = [];
@@ -469,6 +527,7 @@ const Parameters = Type.Object({
   purpose: Type.Optional(Type.Union([Type.Literal("task"), Type.Literal("service")], { description: "task is finite and must be checked before claiming completion; service is intentionally long-lived (default with watch)." })),
   id: Type.Optional(Type.String({ description: "Shell id for output/kill/wait/peek, e.g. s1." })),
   ids: Type.Optional(Type.Array(Type.String(), { maxItems: 20, description: "Selected ids for wait/peek. Omit to inspect all jobs or wait for finite tasks only." })),
+  timeoutMs: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_RUNTIME_MS, description: "start: stop the process after this runtime in milliseconds. Omit for an uncapped job; distinct from waitMs." })),
   waitMs: Type.Optional(Type.Number({ minimum: 0, maximum: 30000, description: "start: wait up to this long (0–30000ms; default 1500 unless watch or purpose service is set) for the job to exit; returns its exit code and output in one call, or the output so far if still running. wait: bounded event-driven wait (default 1000ms). Esc cancels the wait, not the shell." })),
   lines: Type.Optional(Type.Number({ description: "Line limit for output and start with waitMs (default 40, max 400): the newest unread lines, or the trailing window with all." })),
   all: Type.Optional(Type.Boolean({ description: "output: return the trailing window again instead of only lines new since your last read." }))
@@ -479,7 +538,7 @@ export function registerShells(pi: ExtensionAPI, shells: () => ShellManager | un
   pi.registerTool({
     name: SHELL_TOOL,
     label: "shell",
-    description: "Background jobs: services, watchers and long commands (finite commands under ~2 min belong in bash). start waits up to 1.5 s by default (set waitMs, ≤30s, for longer) and returns exit code and output together when the job ends; with watch or purpose: service it returns at once. output returns only new lines (all: true for the trailing window). peek/list show status, wait blocks boundedly on chosen jobs, kill stops the process tree. Completion notices arrive at the next safe turn boundary and cannot interrupt a response; with no other work, call wait. Results already read are not replayed. Set watch to a regex for the line you wait for (e.g. \"listening|ready|error\"); mark never-ending jobs purpose: service and never wait on them; kill shells you no longer need.",
+    description: "Background jobs: services, watchers and long commands (finite commands under ~2 min belong in bash). Commands use Pi's configured shell: on Windows without Bash, fallback uses PowerShell syntax. timeoutMs stops a job; waitMs only bounds the wait. start waits up to 1.5 s by default (set waitMs, ≤30s, for longer) and returns exit code and output together when the job ends; with watch or purpose: service it returns at once. output returns only new lines (all: true for the trailing window). peek/list show status, wait blocks boundedly on chosen jobs, kill signals the POSIX group or attempts Windows tree termination while the leader exists. Completion notices arrive at the next safe turn boundary and cannot interrupt a response; with no other work, call wait. Results already read are not replayed. Set watch to a regex for the line you wait for (e.g. \"listening|ready|error\"); mark never-ending jobs purpose: service and never wait on them; kill shells you no longer need.",
     promptSnippet: "Services, watchers and long jobs in the background.",
     promptGuidelines: [
       "Use bash for finite commands under ~2 min; jar_shell for services, watchers or long jobs (short but uncertain: start with waitMs). Don't poll; wait on explicit ids before the final summary. Never claim a check passed without its exit code."
@@ -501,10 +560,13 @@ export function registerShells(pi: ExtensionAPI, shells: () => ShellManager | un
             const requestedWait = params.waitMs ?? (waitsByDefault ? QUICK_START_WAIT_MS : undefined);
             const waitMs = requestedWait === undefined ? undefined : Math.max(0, Math.min(30_000, requestedWait));
             if (waitMs !== undefined && !Number.isFinite(waitMs)) return reply("start failed: waitMs must be a number of milliseconds.");
-            const job = manager.start({ command: params.command ?? "", cwd: ctx.cwd, ...(params.name ? { name: params.name } : {}), ...(params.watch ? { watch: params.watch } : {}),
+            if (signal?.aborted) return reply("Start cancelled before spawning.");
+            const shellPath = typeof pi.getSettings === "function" ? pi.getSettings().shellPath : undefined;
+            const job = manager.start({ command: params.command ?? "", cwd: ctx.cwd, ...(shellPath ? { shellPath } : {}), ...(params.timeoutMs === undefined ? {} : { timeoutMs: params.timeoutMs }), ...(params.name ? { name: params.name } : {}), ...(params.watch ? { watch: params.watch } : {}),
               ...(params.notify !== undefined ? { notify: params.notify } : {}), ...(params.purpose ? { purpose: params.purpose } : {}) });
             const started = `Started ${describe(job)} (pid ${job.pid ?? "?"}).`;
             const later = job.notify ? "Completion reaches the model at the next safe turn boundary (or wakes it when idle). If no other useful work remains, use wait now." : "Notifications are off; check it with output.";
+            if (job.complete) { manager.acknowledge([job.id]); return reply(describe(job)); }
             if (waitMs === undefined) return reply(`${started} ${later}`);
             let completed: boolean;
             try { completed = await manager.wait([job.id], waitMs, signal); }

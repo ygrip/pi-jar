@@ -34,6 +34,7 @@ import { registerCacheBreaks } from "../src/cache-breaks.ts";
 import { registerInfoPanels } from "../src/info-panels.ts";
 import { registerLazyOutput } from "../src/lazy-output.ts";
 import { SideUsage } from "../src/side-model.ts";
+import { listProjectSessions } from "../src/session-discovery.ts";
 import { PlanMode } from "../src/plan.ts";
 import { openRolesUi } from "../src/roles-ui.ts";
 import { registerSuggestions, SuggestionState } from "../src/suggest.ts";
@@ -42,7 +43,7 @@ import { ACTIVE_STATES, cleanText, collectStatuses, type JarRole } from "../src/
 import { manageTasks } from "../src/tasks-ui.ts";
 import { registerTaskTool } from "../src/task-tool.ts";
 import { TASK_ENTRY, TodoStore, todoTotals } from "../src/tasks.ts";
-import { formatCost, sessionCost } from "../src/usage.ts";
+import { formatCost, nativeSideCalls, sessionCost } from "../src/usage.ts";
 import { WorkingState } from "../src/working.ts";
 import { ActivityClock, activityDelay } from "../src/activity-clock.ts";
 import { ChangeTracker } from "../src/changes.ts";
@@ -357,7 +358,7 @@ export default function piJar(pi: ExtensionAPI): void {
     if (!ctx.hasUI || ctx.mode !== "tui") { ctx.ui.notify("Session search requires the interactive TUI", "warning"); return; }
     if (overlayOpen) return;
     let sessions;
-    try { sessions = (await SessionManager.list(ctx.cwd)).sort((a, b) => b.modified.getTime() - a.modified.getTime()); }
+    try { sessions = (await listProjectSessions(ctx)).sort((a, b) => b.modified.getTime() - a.modified.getTime()); }
     catch (error) { ctx.ui.notify("Could not search sessions: " + String(error), "error"); return; }
     if (!sessions.length) { ctx.ui.notify("No sessions found for this project", "info"); return; }
     overlayOpen = true;
@@ -379,7 +380,7 @@ export default function piJar(pi: ExtensionAPI): void {
     : openActivity(ctx, target.kind === "activity" ? undefined : target);
   registerAskTool(pi);
   const modelRoles = new ModelRoleManager(pi);
-  const sideUsage = new SideUsage();
+  const sideUsage = new SideUsage(pi);
   // Observe-only: explains costly prompt-cache breaks; subagent processes have no UI to tell.
   const cacheBreaks = registerCacheBreaks(pi, { enabled: () => !delegatedChild && visualSettings.cacheDiagnostics !== false });
   const advisor = registerAdvisor(pi, modelRoles, { enabled: () => !delegatedChild && visualSettings.advisor, gates: () => !delegatedChild && visualSettings.advisorGates, usage: sideUsage });
@@ -488,7 +489,7 @@ export default function piJar(pi: ExtensionAPI): void {
     planMode.setOnApproved((ctx, title, text, steps) => goalLoop.start(ctx, title, steps, text));
   }
   if (!delegatedChild) registerTodoGate(pi, {
-    todos: () => todos, suspended: () => planMode.isEnabled() || !!goals?.isActive(),
+    todos: () => todos, suspended: () => planMode.isEnabled() || !!goals?.isActive() || goalLoop.ownsCurrentTurn(),
     enabled: () => process.env.PI_JAR_TODO_GATE !== "off"
   });
   planMode.setOnEnter((ctx) => goalLoop.pause(ctx, "plan mode is on"));
@@ -566,7 +567,7 @@ export default function piJar(pi: ExtensionAPI): void {
   };
   /** Recent sessions as the welcome lists them (numbered from 1). */
   let welcomeRecent: RecentSession[] = [];
-  const loadRecent = async (ctx: ExtensionContext) => recentSessions(await SessionManager.list(ctx.cwd), ctx.sessionManager.getSessionFile());
+  const loadRecent = async (ctx: ExtensionContext) => recentSessions(await listProjectSessions(ctx), ctx.sessionManager.getSessionFile());
 
   const showWelcome = (ctx: ExtensionContext) => {
     if (!ctx.hasUI || ctx.mode !== "tui" || !enabled) return;
@@ -1199,7 +1200,7 @@ export default function piJar(pi: ExtensionAPI): void {
       let earlier: Awaited<ReturnType<typeof SessionManager.list>> = [];
       try {
         const current = ctx.sessionManager.getSessionFile();
-        earlier = (await SessionManager.list(ctx.cwd)).filter((session) => session.path !== current)
+        earlier = (await listProjectSessions(ctx)).filter((session) => session.path !== current)
           .sort((a, b) => b.modified.getTime() - a.modified.getTime()).slice(0, 50);
       } catch (error) { ctx.ui.notify("pi-jar: earlier sessions unavailable: " + String(error), "warning"); }
       const picked = await openPromptSearch(ctx, collectPrompts(sessionBranch(ctx), earlier));
@@ -1271,7 +1272,7 @@ export default function piJar(pi: ExtensionAPI): void {
           subagents: subagentStats, ...(childRssBytes !== undefined ? { childRssBytes } : {}),
           ...(shells ? { shells: shells.stats() } : {}), ...(discussion ? { discussion: discussion.stats() } : {}),
           ...(quotaCache ? { quota: quotaCache.stats() } : {}),
-          sideCalls: sideUsage.all().length, now: Date.now()
+          sideCalls: sideUsage.all().length + nativeSideCalls(sessionBranch(ctx)).length, now: Date.now()
         }), "info");
         return;
       }
@@ -1288,7 +1289,7 @@ export default function piJar(pi: ExtensionAPI): void {
         try {
           if (arg.endsWith(".jsonl")) {
             // Clicks stage a path in the editor; restrict it to Pi's sessions for this project.
-            target = (await SessionManager.list(ctx.cwd)).find((session) => session.path === arg);
+            target = (await listProjectSessions(ctx)).find((session) => session.path === arg);
           } else {
             if (!recent.length) recent = await loadRecent(ctx);
             target = Number.isInteger(index) && index >= 1 ? recent[index - 1] : undefined;

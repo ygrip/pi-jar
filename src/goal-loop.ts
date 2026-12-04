@@ -57,7 +57,9 @@ export class GoalLoop {
   private readonly pi: ExtensionAPI;
   private readonly options: GoalLoopOptions;
   private prompting = 0;
-  private queued = false;
+  private queuedAt: number | undefined;
+  private boundaryContinuation = false;
+  private goalTurn = false;
   private verifying = false;
   private auditTurn = false;
   private failedPersistence = false;
@@ -71,6 +73,8 @@ export class GoalLoop {
     this.pi = pi;
     this.options = options;
   }
+
+  ownsCurrentTurn(): boolean { return this.goalTurn; }
 
   maxRounds(): number { return Math.max(1, Math.floor(this.options.maxRounds?.() ?? DEFAULT_GOAL_ROUNDS)); }
   private tasks(): Todo[] { return this.options.todos()?.all() ?? []; }
@@ -94,15 +98,21 @@ export class GoalLoop {
   }
 
   private canDispatch(ctx: ExtensionContext): boolean {
-    return !this.queued && !this.verifying && !this.failedPersistence && !this.options.planActive()
-      && ctx.isIdle() && !ctx.hasPendingMessages();
+    if (this.verifying || this.failedPersistence || this.options.planActive() || !ctx.isIdle() || ctx.hasPendingMessages()) return false;
+    // Pi's dispatch API returns void. Recover an idle claim that never started,
+    // while consecutive manual resume commands remain single-flight.
+    if (this.queuedAt !== undefined && Date.now() - this.queuedAt < 5000) return false;
+    this.queuedAt = undefined;
+    return true;
   }
 
   private dispatch(ctx: ExtensionContext, text: string): void {
-    this.queued = true;
-    try { this.pi.sendUserMessage(text, { deliverAs: "followUp" }); }
+    this.queuedAt = Date.now();
+    // A machine continuation is not a new user prompt and cannot be consumed
+    // by another extension's human input hook.
+    try { this.pi.sendMessage({ customType: CONTINUATION_TYPE, content: text, display: false }, { triggerTurn: true, deliverAs: "followUp" }); }
     catch {
-      this.queued = false;
+      this.queuedAt = undefined;
       this.pause(ctx, "Pi rejected the goal continuation");
     }
   }
@@ -331,7 +341,7 @@ export class GoalLoop {
       }
     });
 
-    this.pi.on("session_start", () => { this.goalToolOffered = false; this.queued = false; this.auditTurn = false; this.roleLabel = undefined; this.failedPersistence = false; });
+    this.pi.on("session_start", () => { this.goalToolOffered = false; this.queuedAt = undefined; this.boundaryContinuation = false; this.goalTurn = false; this.auditTurn = false; this.roleLabel = undefined; this.failedPersistence = false; });
     this.pi.on("ui_prompt_start", () => { this.prompting++; });
     this.pi.on("ui_prompt_end", () => { this.prompting = Math.max(0, this.prompting - 1); });
 
@@ -367,11 +377,13 @@ export class GoalLoop {
     });
 
     this.pi.on("before_agent_start", async (_event, ctx) => {
-      this.queued = false;
+      this.queuedAt = undefined;
+      this.boundaryContinuation = false;
       const store = this.options.goals();
       if (store?.isActive() && !store.ensureScope()) this.failClosed(ctx);
       const goal = store?.current();
-      this.auditTurn = goal?.status === "active" && goal.phase === "audit";
+      this.goalTurn = goal?.status === "active";
+      this.auditTurn = this.goalTurn && goal?.phase === "audit";
       // jar_goal is only useful while a goal runs; inactive, it costs no schema or rules tokens. Tools sit
       // at the front of the prompt, so once offered it stays for the session instead of toggling per goal.
       if (goal && goal.status !== "complete") this.goalToolOffered = true;
@@ -404,7 +416,6 @@ export class GoalLoop {
         this.pause(ctx, event.outcome === "aborted" ? "interrupted" : "turn failed");
         return;
       }
-      if (event.context?.canContinue === false) { this.pause(ctx, "Pi could not continue automatically"); return; }
       if (event.continue || this.prompting) return;
       if (goal.rounds >= this.maxRounds()) { this.pause(ctx, `reached ${this.maxRounds()} automatic rounds`); return; }
       const audit = !!goal.requirements?.length && goal.requirements.every((item) => item.ready);
@@ -415,24 +426,34 @@ export class GoalLoop {
       try { await this.useRole(audit ? "advisor" : "implement", ctx); }
       catch { this.pause(ctx, "could not activate the next goal role"); return; }
       this.options.changed?.(ctx);
+      // Pi previews the history before our draft. A normal assistant-final history
+      // cannot continue until this user-like custom entry has been applied.
+      this.boundaryContinuation = true;
       return {
-        entries: [{ type: "custom_message", customType: CONTINUATION_TYPE, display: false,
+        entries: [...(event.entries ?? []), { type: "custom_message", customType: CONTINUATION_TYPE, display: false,
           content: this.nextMessage(goal, round, audit) }],
         continue: true
       };
     });
 
+    // A continuation starts another low-level run without before_agent_start.
+    this.pi.on("agent_start", () => { this.boundaryContinuation = false; });
+
     this.pi.on("agent_settled", async (event, ctx) => {
       const hadRole = !!this.restoreRole;
-      this.queued = false;
+      const continuationRejected = this.boundaryContinuation;
+      this.queuedAt = undefined;
+      this.boundaryContinuation = false;
+      this.goalTurn = false;
       this.auditTurn = false;
       if (event?.aborted) this.pause(ctx, "interrupted");
+      else if (continuationRejected) this.pause(ctx, "Pi could not continue after applying the goal reminder");
       if (hadRole) {
         await this.restore();
         this.options.changed?.(ctx);
       }
     });
 
-    this.pi.on("session_shutdown", async () => { this.queued = false; this.auditTurn = false; await this.restore(); });
+    this.pi.on("session_shutdown", async () => { this.queuedAt = undefined; this.boundaryContinuation = false; this.goalTurn = false; this.auditTurn = false; await this.restore(); });
   }
 }

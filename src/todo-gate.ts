@@ -34,12 +34,14 @@ export function registerTodoGate(pi: ExtensionAPI, options: TodoGateOptions): vo
   pi.on("input", (event) => { if (event.source === "interactive") nudges = 0; });
   pi.on("session_start", () => { nudges = 0; });
   pi.on("agent_before_settle", (event) => {
-    if (event.outcome !== "completed" || event.continue || event.context?.canContinue === false) return;
+    // The preview before our user-like draft may be false for a normal assistant-final turn.
+    // Pi validates continuation again after drafts have been applied.
+    if (event.outcome !== "completed" || event.continue) return;
     if (options.enabled && !options.enabled()) return;
     if (options.suspended() || nudges >= TODO_GATE_MAX_NUDGES) return;
     const open = openLeaves(options.todos()?.all() ?? []);
     if (!open.length) return;
     nudges++;
-    return { entries: [{ type: "custom_message" as const, customType: TODO_GATE_TYPE, display: false, content: todoGateMessage(open) }], continue: true };
+    return { entries: [...(event.entries ?? []), { type: "custom_message" as const, customType: TODO_GATE_TYPE, display: false, content: todoGateMessage(open) }], continue: true };
   });
 }

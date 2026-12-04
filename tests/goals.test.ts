@@ -64,7 +64,7 @@ function harness(maxRounds = 3, save?: (event: GoalEvent) => void) {
     getActiveTools: () => [...active],
     setActiveTools: (names: string[]) => { active = [...names]; },
     getAllTools: () => [...tools.keys()].map((name) => ({ name })),
-    sendUserMessage(text: string) { sent.push(text); }
+    sendMessage(message: { content: string }, options: { triggerTurn: boolean }) { assert.equal(options.triggerTurn, true); sent.push(message.content); }
   } as unknown as ExtensionAPI;
   const ctx = { cwd: "/fake", hasUI: false, mode: "print", isIdle: () => idle, hasPendingMessages: () => pending,
     ui: { notify(message: string) { notices.push(message); } } } as unknown as ExtensionContext;
@@ -200,13 +200,31 @@ test("resume is single-flight for restored active/idle, busy, and queued session
   assert.match(h.goals.current()?.reason ?? "", /interrupted/);
 });
 
-test("canContinue false, abort, and journal failures never dispatch a phantom continuation", async () => {
+test("an assistant-final preview can continue with the goal draft; only actual rejection pauses", async () => {
   const h = harness();
   await h.command("Ship it");
   await h.run();
-  assert.equal(await h.settle("completed", { context: { canContinue: false } }), undefined);
+  assert.equal(h.loop.ownsCurrentTurn(), true);
+  const earlier = { type: "custom", customType: "other", data: {} };
+  const continuation = await h.settle("completed", { context: { canContinue: false }, entries: [earlier] });
+  assert.equal(continuation?.continue, true);
+  assert.equal(continuation?.entries[0], earlier);
+  assert.match(continuation?.entries[1]?.content, /Continue until each open requirement/);
+  assert.equal(h.goals.current()?.status, "active");
+  await h.events.get("agent_settled")!({ aborted: false }, h.ctx);
+  assert.equal(h.loop.ownsCurrentTurn(), false);
   assert.equal(h.goals.current()?.status, "paused");
-  assert.match(h.goals.current()?.reason ?? "", /could not continue/);
+  assert.match(h.goals.current()?.reason ?? "", /could not continue after applying/);
+  const accepted = harness();
+  await accepted.command("Ship it");
+  await accepted.run();
+  await accepted.settle("completed", { context: { canContinue: false } });
+  await accepted.events.get("agent_start")!({}, accepted.ctx);
+  await accepted.events.get("agent_settled")!({ aborted: false }, accepted.ctx);
+  assert.equal(accepted.goals.current()?.status, "active");
+});
+
+test("journal failures never dispatch a phantom continuation", async () => {
   const broken = harness(3, (event) => { if (event.op === "round" || event.op === "resume") throw Error("write denied"); });
   await broken.command("Ship it");
   await broken.run();

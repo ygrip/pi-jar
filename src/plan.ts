@@ -168,14 +168,19 @@ export class PlanMode {
     if (persist && wasEnabled) this.persist();
   }
 
-  private seedTodos(ctx: ExtensionContext): string | undefined {
-    const store = this.todos();
-    if (!store) return "Could not open this session's task list.";
+  private validateApproval(): string | undefined {
     if (this.planText) {
       const validation = validatePlanDocument(this.planText);
       if (!validation.ok) return this.planProblems(validation);
       this.steps = extractApproachSteps(this.planText);
     }
+    if (!this.steps.length) return "The approved plan has no actionable requirements.";
+    return undefined;
+  }
+
+  private seedTodos(ctx: ExtensionContext): string | undefined {
+    const store = this.todos();
+    if (!store) return "Could not open this session's task list.";
     const error = seedApprovedPlanTodos(store, this.planText || planTextFromSteps(this.steps), this.steps);
     if (!error) this.todosChanged(ctx);
     return error;
@@ -202,7 +207,7 @@ export class PlanMode {
   }
 
   private async implement(ctx: ExtensionContext, role?: string): Promise<boolean> {
-    const error = this.seedTodos(ctx);
+    const error = this.validateApproval() ?? (this.onApproved ? undefined : this.seedTodos(ctx));
     if (error) {
       ctx.ui.notify("Plan not started · " + error, "warning");
       return false;

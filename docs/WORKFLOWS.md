@@ -17,8 +17,8 @@ pi-jar adds four agent workflows on top of Pi. Each is enforced with Pi's public
    turn ended without submit          plan view (after the run settles)
    → hidden reminder (≤ 2/prompt)      approve │ compact+approve │ refine │ stop
                                                ▼
-                         atomically seed jar_todo, restore tools/model, optional role,
-                         send <plan path="…">full text</plan> as the next prompt
+                         persist stable goal requirements and full approved plan,
+                         restore tools/model, then continue in goal mode
 ```
 
 ### Enforcement
@@ -29,7 +29,7 @@ pi-jar adds four agent workflows on top of Pi. Each is enforced with Pi's public
 | `tool_call` guard | Unknown tools fail closed. `bash` must pass the read-only allowlist (no redirection, substitution, globbing or mutating git/find flags). `write`/`edit` must target a `.md` file whose real path (after resolving symlinks on the nearest existing ancestor and on the file itself) is inside the session's plan directory. |
 | Hidden context | Each run gets `[PI-JAR PLAN MODE · READ ONLY]` with the plan directory, the template and the rule to end with `jar_plan_submit`. It is filtered out of context once plan mode ends. |
 | Submission | `jar_plan_submit` reads at most 64 KB, strips control sequences, requires one `#` title and `## Context`, `## Approach` (with numbered/bulleted items or step headings), `## Critical files` and `## Verification`. Success ends the turn (`terminate`). |
-| Checklist scope | The approach preserves numbered items, bullets and leaf step headings in document order. A heading containing tasks groups them; write each deliverable as its own list item. Fenced examples are ignored. Plans over the checklist limit, separate Approach sections, or step titles that collide in the checklist are rejected. If the existing checklist has no room or saving fails, approval does not start implementation. |
+| Checklist scope | The approach preserves numbered items, bullets and leaf step headings in document order. A heading containing tasks groups them; write each deliverable as its own list item. Fenced examples are ignored. Plans over the checklist limit, separate Approach sections, or step titles that collide in the checklist are rejected. The managed path writes the requirement scope to the goal journal before dispatch, independently of scratch checklist capacity. |
 | Reminder | `agent_before_settle` appends a hidden reminder and continues once — at most twice per user prompt — when a completed turn did not submit. Never after an interrupt or error, and never on top of another extension's continuation. |
 
 ### Plan view
@@ -51,7 +51,7 @@ An approved `/plan` starts a bounded goal with the reviewed document and its own
 - **Approve checks:** while idle, use `/goal check R1 ["npm","test"]` to approve a fixed executable and arguments for the requirement. Repeat for each requirement. This human authorization is stored in the goal journal and reused on resume; don't put secrets in argv. Choose a check that actually exercises its requirement. Set up dependencies as part of your approved check if necessary.
 - **Audit:** the model can inspect with `read`, `grep`, `find`, `ls` and use scoped `jar_goal` actions, but cannot invoke shell, delegation, writes, or unknown tools. `jar_goal verify` runs only the approved argv, without a shell, with bounded time/output and a clean Git HEAD checked out in a disposable detached worktree. The check is isolated from normal checkout writes, **not** an OS security sandbox: approve only trusted commands and repository code. Verification is currently POSIX-only and does not auto-commit changes. A failed or stale check cannot be reported as passed.
 - **Completion:** `jar_goal complete` accepts only the current receipt IDs, one per requirement, all bound to the same current clean commit. If a check is missing or a clean commit isn't available, the agent must report the blocker. An audit gap opens the original requirement (and may add a new one) while the rest of that audit invocation stays read-only.
-- **Resume:** `/goal resume` works for a paused or reopened idle goal and avoids issuing another request while Pi is busy or a goal continuation is queued. No continuation on abort, persistence failure, or a Pi boundary that cannot continue. The round cap defaults to eight per user message. Role diagnostics show the actual provider/model/effort and when a configured route fell back or was unavailable.
+- **Resume:** `/goal resume` works for a paused or reopened idle goal and avoids issuing another request while Pi is busy or a goal continuation is queued. No continuation after abort or persistence failure. A normal assistant-final turn gets a user-like draft; if Pi rejects it after validation, the goal pauses with a visible reason. The round cap defaults to eight per user message. Role diagnostics show the actual provider/model/effort and when a configured route fell back or was unavailable.
 
 The goal journal replays scoped state, approved checks, and commit receipts independent of the scratch checklist. Older session entries remain readable, but when resumed they start from the objective as an unverified requirement.
 
@@ -82,7 +82,7 @@ Manual choices win: a model or effort you select yourself (model picker, cycling
 
 ## Usage and context panel
 
-- Usage totals come from the assistant messages on the active branch plus pi-jar's side calls (advisor, commit) for this session. Limit bars use the quota lookup that feeds the footer.
+- Usage totals come from the assistant messages on the active branch plus advisor and commit calls. On Pi 1.8 those side calls are recorded natively on the owning branch; Pi 1.5 uses the bounded session-local fallback. Child usage stays on child sessions rather than being recorded a second time on the parent. Limit bars use the quota lookup that feeds the footer.
 - Context parts are estimated at ~4 characters per token (images ≈1.6k tokens) and scaled to the provider-reported total when known. The autocompact buffer is Pi's compaction reserve (`compaction.reserveTokens`), or 0 when compaction is off. Context files and skills are the ones the last prompt used.
 
 ## Next-prompt suggestions
@@ -116,7 +116,9 @@ jar_shell start {command, watch: "ready|error"}  →  s1 running
 watch matches  or  process exits  →  pi-jar.shell message  →  agent wakes (or it is queued)
 ```
 
-- Each shell runs `/bin/sh -c` in its own process group; `kill` sends SIGTERM to the group, then SIGKILL after 3 s. At most 8 run at once; the 20 most recent are kept.
+- Background jobs use Pi's configured shell and native command transport when available (including Git Bash's environment transport in Pi 1.8). On Linux/macOS Pi normally uses the configured POSIX shell. If native discovery is unavailable on Windows without a configured shell, the fallback is Windows PowerShell; use PowerShell syntax in that case. A broken explicit shell configuration is reported rather than silently changed.
+- `timeoutMs` limits the job's runtime (1 ms to 24 hours); `waitMs` limits only that tool call. Esc stops the wait, not the job. Output is decoded incrementally and bounded even if a child writes a long line or holds its output pipes open.
+- `kill` attempts to stop the POSIX process group or the Windows process tree while the leader is still alive. A process that detaches or outlives a Windows leader may require manual cleanup; Pi Jar does not signal a potentially recycled PID. At most 8 jobs run at once; the 20 most recent are kept.
 - A watch fires once per shell. With `notify: false` nothing wakes the agent; it can still read `output`.
 - In goal mode, starting a shell with a non-read-only command counts as a change and needs an open task, like `bash`.
 
