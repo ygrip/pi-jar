@@ -55,7 +55,8 @@ function harness(maxRounds = 3, save?: (event: GoalEvent) => void) {
   let idle = true;
   let pending = false;
   let candidate = SHA;
-  let verificationFails = false;
+  let verificationFailure: "check" | "precondition" | "infrastructure" | undefined;
+  let failRole = false;
   let active = [GOAL_TOOL];
   const pi = {
     on(name: string, handler: (...args: any[]) => any) { events.set(name, handler); },
@@ -72,6 +73,7 @@ function harness(maxRounds = 3, save?: (event: GoalEvent) => void) {
   const todos = new TodoStore(() => {});
   const roles = { activateTemporaryWithResult: async (role: string) => {
     roleCalls.push("on:" + role);
+    if (failRole) throw new Error("role unavailable");
     return { role, outcome: "applied", provider: "test", model: "actual", thinking: "high", fallbackIndex: 1,
       restore: async () => { roleCalls.push("off:" + role); } };
   } } as unknown as ModelRoleManager;
@@ -79,7 +81,8 @@ function harness(maxRounds = 3, save?: (event: GoalEvent) => void) {
   const loop = new GoalLoop(pi, { goals: () => goals, todos: () => todos, roles, planActive: () => planActive, maxRounds: () => maxRounds,
     candidate: async () => candidate, verifyCheck: async (_cwd, argv) => {
       verificationCalls.push([...argv]);
-      return verificationFails ? { error: "failed" } : { commit: candidate };
+      if (verificationFailure) return { error: "failed", kind: verificationFailure };
+      return { commit: candidate };
     }, completed: (_ctx, goal) => completed.push(goal.text) });
   loop.register();
   const settle = (outcome = "completed", extra: object = {}) => events.get("agent_before_settle")!({ outcome, continue: false, entries: [], context: { canContinue: true }, ...extra }, ctx);
@@ -89,7 +92,10 @@ function harness(maxRounds = 3, save?: (event: GoalEvent) => void) {
     loop, verificationCalls, active: () => active, run: () => events.get("before_agent_start")!({}, ctx),
     setPlan: (value: boolean) => { planActive = value; }, setIdle: (v: boolean) => { idle = v; },
     setPending: (v: boolean) => { pending = v; }, setCandidate: (v: string) => { candidate = v; },
-    setVerificationFails: (v: boolean) => { verificationFails = v; }, command: (text: string) => commands.get("goal")!(text, ctx) };
+    setVerificationFails: (v: boolean) => { if (v) verificationFailure = "check"; else verificationFailure = undefined; },
+    setVerificationFailure: (kind: "check" | "precondition" | "infrastructure") => { verificationFailure = kind; },
+    setRoleFailure: () => { failRole = true; },
+    command: (text: string) => commands.get("goal")!(text, ctx) };
 }
 
 test("reviewed P0/P1/P2 scope survives scratch todo replacement and earlier goal completion", async () => {
@@ -98,7 +104,7 @@ test("reviewed P0/P1/P2 scope survives scratch todo replacement and earlier goal
   h.goals.setStatus("complete", { evidence: "legacy" });
   h.todos.write([{ title: "P0", status: "completed" }]);
   await h.loop.start(h.ctx, "Ship all three", ["P0", "P1", "P2"], "full plan contents");
-  assert.deepEqual(h.sent, ["Work toward the active goal: Ship all three"]);
+  assert.deepEqual(h.sent, [`[PI-JAR GOAL ${h.goals.current()!.id}] Work toward the active goal: Ship all three`]);
   const injected = await h.run();
   assert.match(injected.message.content, /full plan contents/);
   assert.match((await h.tool({ action: "get" })).content[0].text, /R1 P0[\s\S]*R2 P1[\s\S]*R3 P2/);
@@ -126,6 +132,37 @@ test("goal tool stays registered once used; static context is deduplicated", asy
   await h.events.get("session_start")!({}, h.ctx);
   await h.run();
   assert.deepEqual(h.active(), []);
+});
+
+test("paused implementation stays guarded until the managed turn settles", async () => {
+  const h = harness();
+  await h.command("Ship it");
+  await h.run();
+  h.loop.pause(h.ctx, "blocked");
+  assert.equal((await h.guard("edit", { path: "code.ts" }))?.block, true);
+  assert.equal(await h.guard("read", { path: "code.ts" }), undefined);
+});
+
+test("failed role activation keeps the managed turn read-only", async () => {
+  const h = harness();
+  await h.command("Ship it");
+  h.setRoleFailure();
+  await h.run();
+  assert.equal(h.goals.current()?.status, "paused");
+  assert.equal((await h.guard("edit", { path: "code.ts" }))?.block, true);
+});
+
+test("goal context excludes contracts and continuations from a replaced goal", async () => {
+  const h = harness();
+  await h.command("First goal");
+  const first = (await h.run()).message;
+  const firstId = h.goals.current()!.id;
+  h.loop.pause(h.ctx, "replace");
+  h.goals.set("Second goal");
+  const second = (await h.run()).message;
+  const messages = [first, { customType: "pi-jar.goal-continuation", content: `[PI-JAR GOAL ${firstId}] old` }, second];
+  const projected = await h.events.get("context")!({ messages }, h.ctx);
+  assert.deepEqual(projected.messages, [second]);
 });
 
 test("audit locks all mutation and unknown tools even after recording a gap", async () => {
@@ -182,6 +219,22 @@ test("failed or aborted recheck cannot reuse the previous successful receipt", a
   assert.equal((await h.tool({ action: "complete", receipts })).details.ok, false);
 });
 
+test("verification failure category determines whether readiness is reopened", async () => {
+  for (const kind of ["check", "precondition", "infrastructure"] as const) {
+    const h = harness();
+    await h.command("Ship it");
+    await h.run();
+    await h.command('check R1 ["npm","test"]');
+    await h.tool({ action: "ready", requirement: "R1" });
+    await h.settle();
+    h.setVerificationFailure(kind);
+    assert.equal((await h.tool({ action: "verify", requirement: "R1" })).details.ok, false);
+    assert.equal(h.goals.current()?.requirements?.[0]?.ready, kind !== "check", kind);
+    if (kind === "check") assert.equal(h.goals.current()?.status, "active", kind);
+    else assert.equal(h.goals.current()?.status, "paused", kind);
+  }
+});
+
 test("resume is single-flight for restored active/idle, busy, and queued sessions", async () => {
   const h = harness();
   h.goals.set("Ship it");
@@ -193,7 +246,7 @@ test("resume is single-flight for restored active/idle, busy, and queued session
   assert.deepEqual(h.sent, []);
   h.setPending(false);
   await Promise.all([h.command("resume"), h.command("resume")]);
-  assert.deepEqual(h.sent, ["Resume work on the active goal: Ship it"]);
+  assert.deepEqual(h.sent, [`[PI-JAR GOAL ${h.goals.current()!.id}] Resume work on the active goal: Ship it`]);
   await h.run();
   await h.events.get("agent_settled")!({ aborted: true }, h.ctx);
   assert.equal(h.goals.current()?.status, "paused");

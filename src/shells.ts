@@ -58,7 +58,13 @@ export interface ShellJob {
 }
 export type ShellEvent = { kind: "match" | "exit"; job: ShellJob };
 export interface StartOptions { command: string; cwd: string; name?: string; watch?: string; notify?: boolean; purpose?: "task" | "service"; timeoutMs?: number; shellPath?: string }
-export interface ShellManagerOptions { budgetChars?: number; liveTailChars?: number; resolveLaunch?: typeof resolveShellLaunch }
+export interface ShellManagerOptions {
+  budgetChars?: number;
+  liveTailChars?: number;
+  resolveLaunch?: typeof resolveShellLaunch;
+  platform?: NodeJS.Platform;
+  signalTree?: typeof signalProcessTree;
+}
 /** One caller read: `missed` lines were trimmed before they were read, `skipped` unread lines
  * were retained but fell outside the requested line limit. */
 export interface ShellRead { lines: string[]; missed: number; skipped: number }
@@ -89,6 +95,9 @@ interface ShellEntry {
   partials: Record<Stream, PartialLine>;
   outputOrder: number;
   leaderExited?: boolean;
+  treeTerminationStarted?: boolean;
+  treeKillSent?: boolean;
+  terminationPending?: boolean;
   deadline?: ReturnType<typeof setTimeout>;
   /** Retained line characters, maintained incrementally with the manager total. */
   chars: number;
@@ -114,11 +123,15 @@ export class ShellManager {
   private readonly onEvent: (event: ShellEvent) => void;
   private readonly spawnShell: typeof spawn;
   private readonly resolveLaunch: typeof resolveShellLaunch;
+  private readonly platform: NodeJS.Platform;
+  private readonly signalTree: typeof signalProcessTree;
   onChange?: () => void;
   constructor(onEvent: (event: ShellEvent) => void, spawnShell: typeof spawn = spawn, options: ShellManagerOptions = {}) {
     this.onEvent = onEvent;
     this.spawnShell = spawnShell;
     this.resolveLaunch = options.resolveLaunch ?? resolveShellLaunch;
+    this.platform = options.platform ?? process.platform;
+    this.signalTree = options.signalTree ?? signalProcessTree;
     this.budgetChars = Math.max(1, Math.floor(options.budgetChars ?? DEFAULT_BUDGET_CHARS));
     this.liveTailChars = Math.max(0, Math.floor(options.liveTailChars ?? DEFAULT_LIVE_TAIL_CHARS));
   }
@@ -247,7 +260,12 @@ export class ShellManager {
       job.signal = signal;
       job.endedAt ??= Date.now();
       // Closing inherited pipes is bounded even when descendants outlive the leader.
-      entry.closeTimer = setTimeout(() => complete(code, signal), EXIT_DRAIN_MS);
+      entry.closeTimer = setTimeout(() => {
+        if (entry.finished) return;
+        entry.job.status = "failed";
+        entry.job.error = "process output did not close after the shell leader exited";
+        complete(code, signal);
+      }, EXIT_DRAIN_MS);
       entry.closeTimer.unref?.();
     });
     if (options.timeoutMs !== undefined) {
@@ -296,7 +314,8 @@ export class ShellManager {
     if (entry.finished || entry.job.status !== "running") return;
     entry.job.status = "failed";
     entry.job.error = cleanText(error instanceof Error ? error.message : String(error), 360);
-    this.finish(entry);
+    if (entry.child?.pid !== undefined) this.stop(entry);
+    else this.finish(entry);
   }
 
   private push(entry: ShellEntry, raw: string): void {
@@ -354,7 +373,7 @@ export class ShellManager {
   }
 
   private finish(entry: ShellEntry): void {
-    if (entry.finished) return;
+    if (entry.finished || entry.terminationPending) return;
     entry.finished = true;
     for (const line of this.partialLines(entry)) this.push(entry, line);
     for (const name of STREAMS) { entry.partials[name].text = ""; entry.partials[name].read = 0; }
@@ -363,7 +382,13 @@ export class ShellManager {
     clearTimeout(entry.timer);
     clearTimeout(entry.closeTimer);
     clearTimeout(entry.deadline);
-    if (entry.child && (process.platform !== "win32" || !entry.leaderExited)) signalProcessTree(entry.child);
+    if (entry.child && this.platform !== "win32" && !entry.treeKillSent) {
+      // A leader may close while descendants ignore SIGTERM; kill the group before releasing it.
+      void this.signalTree(entry.child, "SIGKILL", this.platform);
+    } else if (entry.child && !entry.treeTerminationStarted && !entry.leaderExited) {
+      entry.treeTerminationStarted = true;
+      void this.signalTree(entry.child, undefined, this.platform);
+    }
     entry.child?.stdin?.destroy?.();
     entry.child?.stdout?.destroy?.();
     entry.child?.stderr?.destroy?.();
@@ -436,13 +461,46 @@ export class ShellManager {
   }
 
   private stop(entry: ShellEntry): void {
-    if (entry.finished || !entry.child) return;
+    if (entry.finished || entry.treeTerminationStarted || !entry.child) return;
     clearTimeout(entry.deadline);
-    signalProcessTree(entry.child, "SIGTERM");
-    entry.timer = setTimeout(() => {
+    entry.treeTerminationStarted = true;
+    entry.terminationPending = this.platform === "win32";
+    const termination = this.signalTree(entry.child, "SIGTERM", this.platform);
+    if (this.platform !== "win32") {
+      // POSIX signaling is synchronous. Start the grace timer immediately so timer-driven callers
+      // cannot advance past it before a Promise callback schedules the escalation.
+      entry.timer = setTimeout(() => {
+        entry.treeKillSent = true;
+        void this.signalTree(entry.child!, "SIGKILL", this.platform).then((killed) => {
+          if (!killed) {
+            entry.job.status = "failed";
+            entry.job.error = "could not confirm process-tree termination";
+          }
+          this.finish(entry);
+        });
+      }, KILL_GRACE_MS);
+      entry.timer.unref?.();
+      void termination.then((terminated) => {
+        if (!terminated && !entry.finished) {
+          entry.job.status = "failed";
+          entry.job.error = "could not confirm process-tree termination";
+          this.finish(entry);
+        }
+      });
+      this.onChange?.();
+      return;
+    }
+    void termination.then((terminated) => {
+      entry.terminationPending = false;
+      if (entry.finished) return;
+      if (!terminated) {
+        entry.job.status = "failed";
+        entry.job.error = "could not confirm process-tree termination";
+        this.finish(entry);
+        return;
+      }
       this.finish(entry);
-    }, KILL_GRACE_MS);
-    entry.timer.unref?.();
+    });
     this.onChange?.();
   }
 

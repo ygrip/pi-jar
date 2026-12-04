@@ -20,23 +20,53 @@ export interface ProcessOptions {
   env?: NodeJS.ProcessEnv;
 }
 
-/** The caller must spawn POSIX children with detached:true so they own their process group. */
-export function signalProcessTree(child: ChildProcess, signal: NodeJS.Signals = "SIGKILL"): void {
-  if (child.pid !== undefined && process.platform !== "win32") {
-    try { process.kill(-child.pid, signal); return; } catch { /* group may already have exited */ }
-  } else if (child.pid !== undefined && process.platform === "win32") {
-    // Node's kill() only terminates the leader on Windows. taskkill /T includes descendants.
-    try {
-      const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
-      killer.on("error", () => { try { child.kill(signal); } catch { /* already exited */ } });
-      const timer = setTimeout(() => { try { killer.kill(); } catch { /* already exited */ } }, 1000);
-      killer.once("close", () => clearTimeout(timer));
+/** The caller must spawn POSIX children with detached:true so they own their process group.
+ * Windows callers can await the result to keep capacity reserved until taskkill settles. */
+export function signalProcessTree(
+  child: ChildProcess,
+  signal: NodeJS.Signals = "SIGKILL",
+  platform: NodeJS.Platform = process.platform,
+  spawnTaskkill: typeof spawn = spawn
+): Promise<boolean> {
+  if (child.pid !== undefined && platform !== "win32") {
+    try { process.kill(-child.pid, signal); return Promise.resolve(true); } catch { /* group may already have exited */ }
+  } else if (child.pid !== undefined && platform === "win32") {
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const finish = (terminated: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        resolve(terminated);
+      };
+      const killLeader = () => {
+        try { child.kill(signal); } catch { /* already exited */ }
+      };
+      let killer: ChildProcess;
+      try {
+        // Node's kill() only terminates the leader on Windows. taskkill /T includes descendants.
+        killer = spawnTaskkill("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+      } catch {
+        killLeader();
+        resolve(false);
+        return;
+      }
+      timer = setTimeout(() => {
+        try { killer.kill(); } catch { /* already exited */ }
+        killLeader();
+        finish(false);
+      }, 1000);
       timer.unref();
-      return;
-    } catch { /* fall back to killing the leader */ }
+      killer.once("error", () => { killLeader(); finish(false); });
+      killer.once("close", (code) => {
+        if (code !== 0) killLeader();
+        finish(code === 0);
+      });
+    });
   }
-  if (child.exitCode !== null || child.signalCode) return;
-  try { child.kill(signal); } catch { /* already exited */ }
+  if (child.exitCode !== null || child.signalCode) return Promise.resolve(true);
+  try { child.kill(signal); return Promise.resolve(true); } catch { return Promise.resolve(false); }
 }
 
 /** Bounded, cancellable execution. Neither a hung leader nor inherited pipes can hold the caller. */
@@ -80,9 +110,12 @@ export function runProcess(command: string, args: readonly string[], options: Pr
       if (settled) return;
       settled = true;
       cleanup();
-      signalProcessTree(child);
+      const termination = signalProcessTree(child);
       destroyPipes();
-      reject(error);
+      void termination.then((terminated) => {
+        if (!terminated) error.message += "; could not confirm process-tree termination";
+        reject(error);
+      });
     };
     const complete = (code: number | null, signal: NodeJS.Signals | null) => {
       if (settled) return;
@@ -124,8 +157,7 @@ export function runProcess(command: string, args: readonly string[], options: Pr
       // A descendant can retain stdout after its leader exits. Drain briefly, then kill the
       // remaining group and settle explicitly rather than relying on a never-arriving close.
       exitTimer = setTimeout(() => {
-        signalProcessTree(child);
-        complete(code, signal);
+        fail(new ProcessExecutionError(`${command} process output did not close after exit`, code ?? undefined, signal));
       }, 250);
       exitTimer.unref();
     });

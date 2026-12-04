@@ -87,6 +87,16 @@ Do not implement yet.`);
   ].join("\n"));
 });
 
+test("approach rejects ambiguous parent headings and retains full requirement text", () => {
+  const document = (approach: string) => `# Plan\n\n## Context\nWhy\n\n## Approach\n${approach}\n\n## Critical files\nfile.ts\n\n## Verification\ntest\n`;
+  for (const approach of ["### Implement authentication\n- Add a regression test", "### Implement authentication\n#### Add a regression test"]) {
+    assert.match(validatePlanDocument(document(approach)).problems.join(" "), /avoid headings with nested/);
+  }
+  const longStep = "Implement " + "x".repeat(200);
+  assert.deepEqual(extractApproachSteps(document("- " + longStep)), [longStep]);
+  assert.match(validatePlanDocument(document("- " + "x".repeat(1025))).problems.join(" "), /at most 1024/);
+});
+
 test("plan sections ignore headings inside fenced code and keep bodies", () => {
   const text = "# Title\n\nIntro\n\n## Context\nWhy\n```md\n# not a heading\n```\n## Approach\n### 1. First\nDo it\n### 2. Second\n";
   const sections = parsePlanSections(text);

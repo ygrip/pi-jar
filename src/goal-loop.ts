@@ -106,14 +106,17 @@ export class GoalLoop {
     return true;
   }
 
-  private dispatch(ctx: ExtensionContext, text: string): void {
+  private dispatch(ctx: ExtensionContext, text: string): boolean {
     this.queuedAt = Date.now();
     // A machine continuation is not a new user prompt and cannot be consumed
     // by another extension's human input hook.
-    try { this.pi.sendMessage({ customType: CONTINUATION_TYPE, content: text, display: false }, { triggerTurn: true, deliverAs: "followUp" }); }
-    catch {
+    try {
+      this.pi.sendMessage({ customType: CONTINUATION_TYPE, content: text, display: false }, { triggerTurn: true, deliverAs: "followUp" });
+      return true;
+    } catch {
       this.queuedAt = undefined;
       this.pause(ctx, "Pi rejected the goal continuation");
+      return false;
     }
   }
 
@@ -197,8 +200,13 @@ export class GoalLoop {
     try {
       const result = await (this.options.verifyCheck ?? verifyGoalCheck)(ctx.cwd, item.check, signal);
       if (!result.commit || signal?.aborted) {
-        // Re-open the obligation so an earlier pass cannot be reused after a failed re-check.
-        if (!signal?.aborted && JSON.stringify(store.current()) === JSON.stringify(attempt) && !store.gap(requirement)) this.failClosed(ctx);
+        if (!signal?.aborted && JSON.stringify(store.current()) === JSON.stringify(attempt)) {
+          if (result.kind === "check") {
+            if (!store.gap(requirement)) this.failClosed(ctx);
+          } else {
+            this.pause(ctx, result.error ?? "verification infrastructure failed");
+          }
+        }
         return { ok: false, message: result.error ?? "Verification did not finish." };
       }
       const after = store.current();
@@ -208,22 +216,23 @@ export class GoalLoop {
       this.options.changed?.(ctx);
       return { ok: true, message: requirement + " passed on " + receipt.commit + "; receipt " + receipt.id };
     } catch (error) {
-      if (!signal?.aborted && JSON.stringify(store.current()) === JSON.stringify(attempt) && !store.gap(requirement)) this.failClosed(ctx);
-      return { ok: false, message: "Verification failed: " + cleanText(String(error), 360) };
+      const message = "Verification infrastructure failed: " + cleanText(String(error), 360);
+      if (!signal?.aborted && JSON.stringify(store.current()) === JSON.stringify(attempt)) this.pause(ctx, message);
+      return { ok: false, message };
     } finally { this.verifying = false; }
   }
 
   /** Set a goal and kick off the implementor. A reviewed plan supplies its own immutable scope. */
-  async start(ctx: ExtensionContext, text: string, scope?: readonly string[], approvedPlan?: string): Promise<void> {
+  async start(ctx: ExtensionContext, text: string, scope?: readonly string[], approvedPlan?: string): Promise<boolean> {
     const store = this.options.goals();
-    if (!store) { ctx.ui.notify("Goal state is unavailable before the session starts", "warning"); return; }
-    if (!this.canDispatch(ctx)) { ctx.ui.notify("Goal not started: finish the current turn or leave plan mode first.", "warning"); return; }
-    if (text.length > MAX_GOAL_LENGTH) { ctx.ui.notify(`Goal exceeds ${MAX_GOAL_LENGTH} characters; nothing was saved.`, "warning"); return; }
-    if (!store.set(text, scope, approvedPlan)) { ctx.ui.notify("Could not save a valid goal and requirement scope. Nothing was started.", "error"); return; }
+    if (!store) { ctx.ui.notify("Goal state is unavailable before the session starts", "warning"); return false; }
+    if (!this.canDispatch(ctx)) { ctx.ui.notify("Goal not started: finish the current turn or leave plan mode first.", "warning"); return false; }
+    if (text.length > MAX_GOAL_LENGTH) { ctx.ui.notify(`Goal exceeds ${MAX_GOAL_LENGTH} characters; nothing was saved.`, "warning"); return false; }
+    if (!store.set(text, scope, approvedPlan)) { ctx.ui.notify("Could not save a valid goal and requirement scope. Nothing was started.", "error"); return false; }
     const goal = store.current()!;
     this.options.changed?.(ctx);
     ctx.ui.notify("◎ Goal active · " + cleanText(goal.text, 72), "info");
-    this.dispatch(ctx, "Work toward the active goal: " + goal.text);
+    return this.dispatch(ctx, `[PI-JAR GOAL ${goal.id}] Work toward the active goal: ` + goal.text);
   }
 
   /** Ask for a goal in the TUI editor (welcome action). */
@@ -324,7 +333,7 @@ export class GoalLoop {
           if (!this.canDispatch(ctx)) { ctx.ui.notify("Goal cannot resume while Pi is busy, has pending work, or failed to save state.", "warning"); return; }
           if (!store.resume()) { this.failClosed(ctx); return; }
           this.options.changed?.(ctx);
-          this.dispatch(ctx, "Resume work on the active goal: " + goal.text);
+          this.dispatch(ctx, `[PI-JAR GOAL ${goal.id}] Resume work on the active goal: ` + goal.text);
           return;
         }
         if (!raw || verb === "status") {
@@ -355,7 +364,8 @@ export class GoalLoop {
 
     this.pi.on("tool_call", async (event) => {
       const goal = this.goal();
-      if (this.auditTurn || (goal?.status === "active" && (this.failedPersistence || goal.phase === "audit"))) {
+      if (this.auditTurn || (this.goalTurn && (this.failedPersistence || goal?.status !== "active"))
+        || (goal?.status === "active" && (this.failedPersistence || goal.phase === "audit"))) {
         if (!AUDIT_TOOLS.has(event.toolName)) return { block: true, reason: "Goal audit permits only read tools and scoped goal actions; source changes and shell/extension tools are blocked." };
         return;
       }
@@ -401,9 +411,16 @@ export class GoalLoop {
     this.pi.on("context", async (event) => {
       const goal = this.goal();
       const active = !!goal && goal.status !== "complete";
+      const belongsToGoal = (message: unknown): boolean => {
+        const content = (message as { content?: unknown }).content;
+        if (typeof content !== "string" || !goal) return false;
+        return content.startsWith(`[PI-JAR ACTIVE GOAL ${goal.id}]`)
+          || content.startsWith(`[PI-JAR GOAL ${goal.id}]`)
+          || content.startsWith(`[PI-JAR GOAL ${goal.id} ·`);
+      };
       const messages = projectWorkflowMessages(event.messages, {
-        [CONTEXT_TYPE]: { keep: active, dedupe: true },
-        [CONTINUATION_TYPE]: { keep: active }
+        [CONTEXT_TYPE]: { keep: active, dedupe: true, keepMessage: belongsToGoal },
+        [CONTINUATION_TYPE]: { keep: active, keepMessage: belongsToGoal }
       });
       if (messages) return { messages };
     });

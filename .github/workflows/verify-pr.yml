@@ -60,6 +60,11 @@ jobs:
       - name: Full suite on Linux
         if: runner.os == 'Linux'
         run: npm test
+      - name: Goal, plan, and Pi compatibility tests on every matrix version
+        run: >-
+          node --experimental-strip-types --test
+          tests/goals.test.ts tests/plan-mode.test.ts tests/plan-approval.test.ts
+          tests/plan-utils.test.ts tests/goal-verify.test.ts tests/pi-compat.test.ts
       - name: Native background shell and platform tests
         if: runner.os != 'Linux'
         run: node --experimental-strip-types --test tests/shells.test.ts tests/shell-platform.test.ts

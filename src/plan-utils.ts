@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { cleanText } from "./status.ts";
 import { MAX_TODOS, type TodoStore } from "./tasks.ts";
+import { MAX_GOAL_LENGTH } from "./goals.ts";
 
 const SIMPLE_READ_COMMANDS = new Set([
   "cat", "head", "tail", "grep", "rg", "ls", "pwd", "wc", "sort", "diff",
@@ -183,12 +184,13 @@ function approachSteps(sections: readonly PlanSection[], index: number): string[
     const next = tree[offset + 1];
     if (offset === 0 || items.length || (next && next.level > section.level)) return items;
     return [section.title.replace(/^(?:step\s*)?\d+[.):]?\s+/i, "")];
-  }).map((step) => cleanText(step.replace(/\*\*/g, ""), 120)).filter(Boolean);
+  }).map((step) => cleanText(step.replace(/\*\*/g, ""), 4096)).filter(Boolean);
 }
 
 export function planStepProblems(steps: readonly string[]): string[] {
   if (!steps.length) return ["list concrete numbered steps, bullet items, or step headings under `## Approach`"];
   if (steps.length > MAX_TODOS) return [`the approach has ${steps.length} steps; the checklist supports at most ${MAX_TODOS}. Approve a smaller plan instead of dropping steps.`];
+  if (steps.some((step) => step.length > MAX_GOAL_LENGTH)) return [`each requirement must be at most ${MAX_GOAL_LENGTH} characters; shorten it rather than truncating its scope`];
   if (new Set(steps.map((step) => cleanText(step, 120).toLowerCase())).size !== steps.length) {
     return ["step titles must remain distinct in the checklist's first 120 characters; add a short identifier or phase prefix"];
   }
@@ -209,6 +211,13 @@ export function validatePlanDocument(text: string): PlanValidation {
       if (sections.some((section, position) => position > index && section.level === level && sectionMatches(section.title, required))) {
         problems.push("combine multiple Approach sections into one so all approved steps are tracked");
       }
+      const tree = sectionTree(sections, index);
+      const ambiguous = tree.some((section, offset) => {
+        if (offset === 0) return false;
+        const next = tree[offset + 1];
+        return sectionItems(section.body).length > 0 || !!next && next.level > section.level;
+      });
+      if (ambiguous) problems.push("avoid headings with nested items or headings in Approach; list each deliverable explicitly so no parent requirement is lost");
       problems.push(...planStepProblems(approachSteps(sections, index)));
     } else {
       const tree = sectionTree(sections, index);

@@ -81,7 +81,7 @@ export class PlanMode {
   private executionRestore: (() => Promise<void>) | undefined;
   private executionRunning = false;
   private restoreRole: (() => Promise<void>) | undefined;
-  private onApproved: ((ctx: ExtensionContext, title: string, text: string, steps: readonly string[]) => Promise<void>) | undefined;
+  private onApproved: ((ctx: ExtensionContext, title: string, text: string, steps: readonly string[]) => Promise<boolean>) | undefined;
   private onEnter: ((ctx: ExtensionContext) => void) | undefined;
   private readonly pi: ExtensionAPI;
   private readonly todos: () => TodoStore | undefined;
@@ -104,7 +104,7 @@ export class PlanMode {
     return { enabled: this.enabled, ...(this.planTitle ? { title: this.planTitle } : {}), steps: this.steps.length };
   }
   /** Called when plan mode starts, so goal automation can pause. */
-  setOnApproved(callback: (ctx: ExtensionContext, title: string, text: string, steps: readonly string[]) => Promise<void>): void {
+  setOnApproved(callback: (ctx: ExtensionContext, title: string, text: string, steps: readonly string[]) => Promise<boolean>): void {
     this.onApproved = callback;
   }
   setOnEnter(handler: (ctx: ExtensionContext) => void): void { this.onEnter = handler; }
@@ -213,13 +213,31 @@ export class PlanMode {
       return false;
     }
     await this.leave(ctx);
-    // A role picked in the plan view sticks; otherwise the run uses `implement` and then returns.
-    if (role) await this.roles.activate(role, ctx, true);
-    else if (!this.onApproved && this.roles.resolve("implement")) this.executionRestore = await this.roles.activateTemporary("implement", ctx);
     if (this.onApproved) {
-      await this.onApproved(ctx, this.planTitle ?? "Implement the approved plan", this.planText || planTextFromSteps(this.steps), this.steps);
+      let started = false;
+      let restoreSelectedRole: (() => Promise<void>) | undefined;
+      try {
+        if (role) {
+          const activation = await this.roles.activateTemporaryWithResult(role, ctx);
+          restoreSelectedRole = activation.restore;
+          if (activation.outcome === "unavailable") throw new Error("selected role is unavailable");
+        }
+        started = await this.onApproved(ctx, this.planTitle ?? "Implement the approved plan", this.planText || planTextFromSteps(this.steps), this.steps);
+      } catch (error) {
+        ctx.ui.notify("Goal handoff failed: " + String(error), "error");
+      }
+      if (!started) {
+        if (restoreSelectedRole) await restoreSelectedRole();
+        await this.enter(ctx);
+        this.pendingReview = true;
+        ctx.ui.notify("Plan remains available for review; no implementation was dispatched.", "warning");
+        return false;
+      }
       return true;
     }
+    // A role picked in the plan view sticks; otherwise the run uses `implement` and then returns.
+    if (role) await this.roles.activate(role, ctx, true);
+    else if (this.roles.resolve("implement")) this.executionRestore = await this.roles.activateTemporary("implement", ctx);
     this.pi.sendUserMessage(this.executeMessage(), { deliverAs: "followUp" });
     return true;
   }

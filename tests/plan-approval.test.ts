@@ -31,7 +31,7 @@ test("all approved P0/P1/P2 items are extracted and seeded in one write", () => 
   }
 });
 
-test("mixed phases retain list items, nested steps, and leaf headings in document order", () => {
+test("mixed nested headings and items are rejected rather than silently omitting parent scope", () => {
   const plan = document([
     "1. Check baseline",
     "### P0: Runtime", "- Add service wiring", "  1. Add wiring regression",
@@ -39,11 +39,7 @@ test("mixed phases retain list items, nested steps, and leaf headings in documen
     "### P1: Integration", "Run it in the clean environment.",
     "### P2: Documentation", "1. Update the installation guide"
   ].join("\n"));
-  assert.equal(validatePlanDocument(plan).ok, true);
-  assert.deepEqual(extractApproachSteps(plan), [
-    "Check baseline", "Add service wiring", "Add wiring regression",
-    "Run the smoke test", "P1: Integration", "Update the installation guide"
-  ]);
+  assert.match(validatePlanDocument(plan).problems.join("; "), /avoid headings with nested/);
 });
 
 test("fenced examples do not create tasks or satisfy plan validation", () => {
