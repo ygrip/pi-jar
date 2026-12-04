@@ -311,10 +311,9 @@ export class ModelRoleManager {
     for (const [index, candidate] of candidates.entries()) {
       const model = ctx.modelRegistry.find(candidate.provider, candidate.model);
       if (!model) { failures.push(candidate.provider + "/" + candidate.model + " not found"); continue; }
-      let changed = false;
+      let changed: boolean;
       this.applying = true;
-      try { changed = await this.pi.setModel(model); } catch { /* Try the next configured fallback. */ }
-      finally { this.applying = false; }
+      try { changed = await this.pi.setModel(model); } finally { this.applying = false; }
       if (!changed) { failures.push(candidate.provider + "/" + candidate.model + " unavailable"); continue; }
       if (candidate.thinking) this.withApplying(() => this.pi.setThinkingLevel(candidate.thinking!));
       this.active = role;
