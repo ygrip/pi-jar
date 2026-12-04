@@ -36,7 +36,8 @@ test("kill stops the process group and invalid input is rejected", async () => {
   const events: ShellEvent[] = [];
   const manager = new ShellManager((event) => events.push(event));
   try {
-    const job = manager.start({ command: "sleep 30 & sleep 30; wait", cwd: tmpdir() });
+    const job = manager.start({ command: "echo ready; sleep 30 & sleep 30; wait", cwd: tmpdir() });
+    await waitFor(() => manager.output(job.id).includes("ready"));
     assert.equal(manager.running(), 1);
     assert.equal(manager.kill(job.id), true);
     await waitFor(() => events.some((event) => event.kind === "exit"));
@@ -181,7 +182,7 @@ test("kill is bounded when a shell ignores signals and never emits close", async
   const killed: string[] = [];
   child.kill = (signal: string) => killed.push(signal);
   const events: ShellEvent[] = [];
-  const manager = new ShellManager(event => events.push(event), (() => child) as never);
+  const manager = new ShellManager(event => events.push(event), (() => child) as never, { platform: "linux" });
   const job = manager.start({ command: "test", cwd: tmpdir() });
   assert.equal(manager.kill(job.id), true);
   assert.deepEqual(killed, ["SIGTERM"]);
@@ -362,7 +363,7 @@ test("read cursors survive trimming, cap new lines and show a growing partial li
 
 test("pruning keeps killed-in-grace jobs managed and dispose reclaims draining trees", (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const { children, manager } = fakeShells();
+  const { children, manager } = fakeShells({ platform: "linux" });
   const stubborn = manager.start({ command: "ignore TERM", cwd: tmpdir() });
   manager.kill(stubborn.id);
   for (let index = 0; index < 25; index++) { manager.start({ command: "true", cwd: tmpdir() }); children.at(-1)!.emit("close", 0, null); }
@@ -372,8 +373,7 @@ test("pruning keeps killed-in-grace jobs managed and dispose reclaims draining t
   children.at(-1)!.emit("exit", 0, null);
   assert.equal(manager.get(draining.id)!.complete, false);
   manager.dispose();
-  assert.deepEqual(children.at(-1)!.signals, process.platform === "win32" ? [] : ["SIGKILL"],
-    "dispose reclaims POSIX groups, but Windows never targets a leader PID after exit");
+  assert.deepEqual(children.at(-1)!.signals, ["SIGKILL"], "dispose reclaims POSIX groups after leader exit");
   t.mock.timers.tick(3000);
   assert.deepEqual(children[0]!.signals.slice(0, 2), ["SIGTERM", "SIGKILL"], "the kill grace still ends a stubborn process");
 });
@@ -438,7 +438,7 @@ test("startup exceptions report a terminal job and release capacity", () => {
 test("runtime deadline is independent of the caller and slots stay reserved through termination", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const events: ShellEvent[] = [];
-  const { manager, children } = fakeShells(undefined, (event) => events.push(event));
+  const { manager, children } = fakeShells({ platform: "linux" }, (event) => events.push(event));
   try {
     const job = manager.start({ command: "true", cwd: tmpdir(), timeoutMs: 20 });
     for (let index = 1; index < MAX_RUNNING_SHELLS; index++) manager.start({ command: "true", cwd: tmpdir() });
