@@ -1051,7 +1051,16 @@ test("completions during a moderator run join its settle boundary instead of re-
   await tick();
   t.mock.timers.tick(1000);
   assert.equal(host.sent.length, 0, "nothing reaches Pi's follow-up queue while the moderator runs");
-  const settled = hook("agent_before_settle", { outcome: "completed" }) as { entries: Array<{ content: string; details: { summary: string } }>; continue: boolean };
+  type Settled = { entries: Array<{ content: string; details: { summary: string } }>; continue: boolean };
+  let settled: Settled | undefined;
+  const deadline = Date.now() + 5000;
+  // A stopped worker is visible before the async control handoff finishes its
+  // cleanup. Wait for the boundary event itself, not a fixed number of ticks.
+  while (!settled && Date.now() < deadline) {
+    settled = hook("agent_before_settle", { outcome: "completed" }) as Settled | undefined;
+    if (!settled) await tick();
+  }
+  assert.ok(settled, "the detached stop operation publishes its completion");
   assert.equal(settled.continue, true, "the moderator sees the events before its final answer");
   assert.equal(settled.entries.length, 1, "events coalesce into one message");
   assert.doesNotMatch(settled.entries[0]!.content, /turn ended/, "the stop handoff supersedes the queued turn report");
