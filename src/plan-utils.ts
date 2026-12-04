@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import { cleanText } from "./status.ts";
+import { MAX_TODOS, type TodoStore } from "./tasks.ts";
 
 const SIMPLE_READ_COMMANDS = new Set([
   "cat", "head", "tail", "grep", "rg", "ls", "pwd", "wc", "sort", "diff",
@@ -91,18 +93,22 @@ export function planTextFromSteps(steps: readonly string[]): string {
 
 export interface PlanSection { level: number; title: string; start: number; end: number; body: string }
 
+const FENCE_MARKER = /^\s*(`{3,}|~{3,})(.*)$/;
+
+function updateFence(fence: string | undefined, marker: RegExpExecArray): string | undefined {
+  const run = marker[1]!;
+  if (!fence) return run;
+  return run.startsWith(fence) && !marker[2]!.trim() ? undefined : fence;
+}
+
 /** Split markdown into ATX-heading sections, ignoring `#` lines inside fenced code. */
 export function parsePlanSections(text: string): PlanSection[] {
   const lines = text.replace(/\r/g, "").split("\n");
   const sections: PlanSection[] = [];
   let fence: string | undefined;
   lines.forEach((line, index) => {
-    const marker = /^\s{0,3}(`{3,}|~{3,})/.exec(line)?.[1];
-    if (marker) {
-      if (!fence) fence = marker[0]!.repeat(marker.length);
-      else if (marker.startsWith(fence)) fence = undefined;
-      return;
-    }
+    const marker = FENCE_MARKER.exec(line);
+    if (marker) { fence = updateFence(fence, marker); return; }
     if (fence) return;
     const heading = /^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
     if (!heading) return;
@@ -123,7 +129,7 @@ export const PLAN_TEMPLATE = [
   "Why this change is needed, the literal request, and the intended end state (2–4 sentences).",
   "",
   "## Approach",
-  "1. Ordered, behavior-grouped steps. Name exact files, symbols, reused helpers, signatures and error handling.",
+  "1. List one executable deliverable per item. Use a short, distinct title; put details in prose below it.",
   "2. …",
   "",
   "## Critical files",
@@ -154,6 +160,41 @@ const findSection = (sections: readonly PlanSection[], name: string, minLevel = 
 
 export interface PlanValidation { ok: boolean; title?: string; missing: string[]; problems: string[] }
 
+const STEP_ITEM = /^\s*(?:\d+[.)]|[-*+])\s+(.+)$/;
+
+function sectionItems(body: string): string[] {
+  const items: string[] = [];
+  let fence: string | undefined;
+  for (const line of body.split("\n")) {
+    const marker = FENCE_MARKER.exec(line);
+    if (marker) { fence = updateFence(fence, marker); continue; }
+    if (fence) continue;
+    const item = STEP_ITEM.exec(line)?.[1];
+    if (item) items.push(item.replace(/^\[[ xX]\](?:\s+|$)/, ""));
+  }
+  return items;
+}
+
+/** Preserve the document order. A heading with action children groups them; a leaf heading is a step. */
+function approachSteps(sections: readonly PlanSection[], index: number): string[] {
+  const tree = sectionTree(sections, index);
+  return tree.flatMap((section, offset) => {
+    const items = sectionItems(section.body);
+    const next = tree[offset + 1];
+    if (offset === 0 || items.length || (next && next.level > section.level)) return items;
+    return [section.title.replace(/^(?:step\s*)?\d+[.):]?\s+/i, "")];
+  }).map((step) => cleanText(step.replace(/\*\*/g, ""), 120)).filter(Boolean);
+}
+
+export function planStepProblems(steps: readonly string[]): string[] {
+  if (!steps.length) return ["list concrete numbered steps, bullet items, or step headings under `## Approach`"];
+  if (steps.length > MAX_TODOS) return [`the approach has ${steps.length} steps; the checklist supports at most ${MAX_TODOS}. Approve a smaller plan instead of dropping steps.`];
+  if (new Set(steps.map((step) => cleanText(step, 120).toLowerCase())).size !== steps.length) {
+    return ["step titles must remain distinct in the checklist's first 120 characters; add a short identifier or phase prefix"];
+  }
+  return [];
+}
+
 export function validatePlanDocument(text: string): PlanValidation {
   const sections = parsePlanSections(text);
   const title = sections.find((section) => section.level === 1)?.title;
@@ -163,26 +204,38 @@ export function validatePlanDocument(text: string): PlanValidation {
   for (const required of REQUIRED_PLAN_SECTIONS) {
     const index = findSection(sections, required, 2);
     if (index < 0) { missing.push(required); continue; }
-    const content = sectionTree(sections, index).map((section) => section.body).join("\n");
-    if (!content.trim() && sectionTree(sections, index).length === 1) problems.push(`\`## ${sections[index]!.title}\` is empty`);
-    else if (required === "Approach" && sectionTree(sections, index).length === 1 && !/^\s*(?:\d+[.)]|[-*])\s+\S/m.test(content)) {
-      problems.push("list concrete numbered steps under `## Approach`");
+    if (required === "Approach") {
+      const level = sections[index]!.level;
+      if (sections.some((section, position) => position > index && section.level === level && sectionMatches(section.title, required))) {
+        problems.push("combine multiple Approach sections into one so all approved steps are tracked");
+      }
+      problems.push(...planStepProblems(approachSteps(sections, index)));
+    } else {
+      const tree = sectionTree(sections, index);
+      if (!tree.some((section) => section.body.trim()) && tree.length === 1) problems.push(`\`## ${sections[index]!.title}\` is empty`);
     }
   }
   return { ok: !missing.length && !problems.length, ...(title ? { title } : {}), missing, problems };
 }
 
-/** Actionable steps from the Approach section (`###` step headings or numbered items), falling back to a legacy `Plan:` list. */
+/** Actionable steps from the Approach section, falling back to a legacy `Plan:` list. */
 export function extractApproachSteps(text: string): string[] {
   const sections = parsePlanSections(text);
   const index = findSection(sections, "Approach", 2);
   if (index < 0) return extractPlanSteps(text);
-  const [approach, ...nested] = sectionTree(sections, index);
-  const direct = nested.filter((section) => section.level === approach!.level + 1);
-  const steps = direct.length
-    ? direct.map((section) => section.title.replace(/^(?:step\s*)?\d+[.):]?\s*/i, ""))
-    : approach!.body.split("\n").map((line) => /^\s*\d+[.)]\s+(.+)$/.exec(line)?.[1] ?? "").map((step) => step.replace(/\*\*/g, ""));
-  return steps.map((step) => cleanText(step, 240)).filter(Boolean).slice(0, 50);
+  return approachSteps(sections, index);
+}
+
+/** The approved document, not a matching title in an unrelated checklist, identifies seeded work. */
+export function seedApprovedPlanTodos(store: TodoStore, planText: string, steps: readonly string[]): string | undefined {
+  const [problem] = planStepProblems(steps);
+  if (problem) return problem;
+  const details = "Approved plan step " + createHash("sha256").update(planText).digest("hex");
+  const existing = new Set(store.all().filter((item) => !item.parentId && item.details === details)
+    .map((item) => item.title.toLowerCase()));
+  const missing = steps.filter((step) => !existing.has(cleanText(step, 120).toLowerCase()));
+  if (!missing.length) return undefined;
+  return store.appendTodos(missing.map((title) => ({ title, details, status: "pending" })));
 }
 
 /** Filesystem-safe slug for plan file names. */

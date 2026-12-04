@@ -7,7 +7,7 @@ import { Type } from "typebox";
 import { promptText } from "./dialogs.ts";
 import { type ModelRoleManager } from "./model-roles.ts";
 import { openPlanView } from "./plan-view.ts";
-import { extractApproachSteps, isSafePlanCommand, PLAN_TEMPLATE, planTextFromSteps, validatePlanDocument } from "./plan-utils.ts";
+import { extractApproachSteps, isSafePlanCommand, PLAN_TEMPLATE, planTextFromSteps, seedApprovedPlanTodos, validatePlanDocument } from "./plan-utils.ts";
 import { cleanText } from "./status.ts";
 import { sessionBranch } from "./session-branch.ts";
 import { type TodoStore } from "./tasks.ts";
@@ -164,17 +164,24 @@ export class PlanMode {
     if (persist && wasEnabled) this.persist();
   }
 
-  private seedTodos(ctx: ExtensionContext): void {
+  private seedTodos(ctx: ExtensionContext): string | undefined {
     const store = this.todos();
-    if (!store) return;
-    const existing = new Set(store.all().map((item) => item.title.trim().toLowerCase()));
-    let changed = false;
-    for (const step of this.steps) {
-      const key = step.trim().toLowerCase();
-      if (!key || existing.has(key)) continue;
-      if (store.add(step, "Approved plan step")) { existing.add(key); changed = true; }
+    if (!store) return "Could not open this session's task list.";
+    if (this.planText) {
+      const validation = validatePlanDocument(this.planText);
+      if (!validation.ok) return this.planProblems(validation);
+      this.steps = extractApproachSteps(this.planText);
     }
-    if (changed) this.todosChanged(ctx);
+    const error = seedApprovedPlanTodos(store, this.planText || planTextFromSteps(this.steps), this.steps);
+    if (!error) this.todosChanged(ctx);
+    return error;
+  }
+
+  private planProblems(validation: ReturnType<typeof validatePlanDocument>): string {
+    return [
+      ...validation.missing.map((name) => "add a `## " + name + "` section"),
+      ...validation.problems
+    ].join("; ");
   }
 
   private executeMessage(): string {
@@ -190,13 +197,18 @@ export class PlanMode {
     ].filter(Boolean).join("\n\n");
   }
 
-  private async implement(ctx: ExtensionContext, role?: string): Promise<void> {
-    this.seedTodos(ctx);
+  private async implement(ctx: ExtensionContext, role?: string): Promise<boolean> {
+    const error = this.seedTodos(ctx);
+    if (error) {
+      ctx.ui.notify("Plan not started · " + error, "warning");
+      return false;
+    }
     await this.leave(ctx);
     // A role picked in the plan view sticks; otherwise the run uses `implement` and then returns.
     if (role) await this.roles.activate(role, ctx, true);
     else if (this.roles.resolve("implement")) this.executionRestore = await this.roles.activateTemporary("implement", ctx);
     this.pi.sendUserMessage(this.executeMessage(), { deliverAs: "followUp" });
+    return true;
   }
 
   private compactThenImplement(ctx: ExtensionContext, role?: string): void {
@@ -208,7 +220,7 @@ export class PlanMode {
       onComplete: () => {
         if (!this.enabled || generation !== this.compactGeneration) return;
         this.compacting = false;
-        ctx.ui.notify("Context compacted · starting approved plan", "info");
+        ctx.ui.notify("Context compacted · checking the approved plan", "info");
         void this.implement(ctx, role);
       },
       onError: (error) => {
@@ -242,15 +254,24 @@ export class PlanMode {
         if (action === "edit") {
           const edited = await ctx.ui.editor("Edit plan" + (this.planPath ? " · " + this.planPath : ""), this.planText);
           if (edited != null && edited.trim() && edited !== this.planText) {
-            this.planText = safePlanText(edited);
-            this.planTitle = validatePlanDocument(this.planText).title ?? this.planTitle;
+            const editedText = safePlanText(edited);
+            const validation = validatePlanDocument(editedText);
+            if (!validation.ok) {
+              ctx.ui.notify("Plan edits not saved · " + this.planProblems(validation), "warning");
+              continue;
+            }
+            this.planText = editedText;
+            this.planTitle = validation.title ?? this.planTitle;
             this.steps = extractApproachSteps(this.planText);
             try { this.writeBack(this.planText); } catch (error) { ctx.ui.notify("Plan edited in memory but not saved: " + (error as Error).message, "warning"); }
             this.persist();
           }
           continue;
         }
-        if (action === "implement") { if (!this.enabled) await this.enter(ctx, false); await this.implement(ctx, result?.role); }
+        if (action === "implement") {
+          if (!this.enabled) await this.enter(ctx, false);
+          if (!await this.implement(ctx, result?.role)) continue;
+        }
         else if (action === "compact") { if (!this.enabled) await this.enter(ctx, false); this.compactThenImplement(ctx, result?.role); }
         else if (action === "refine") {
           const feedback = await promptText(ctx, "Refine plan", "What should change in the plan?");

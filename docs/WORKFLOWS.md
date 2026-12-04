@@ -17,7 +17,7 @@ pi-jar adds four agent workflows on top of Pi. Each is enforced with Pi's public
    turn ended without submit          plan view (after the run settles)
    → hidden reminder (≤ 2/prompt)      approve │ compact+approve │ refine │ stop
                                                ▼
-                         seed jar_todo, restore tools/model, optional role,
+                         atomically seed jar_todo, restore tools/model, optional role,
                          send <plan path="…">full text</plan> as the next prompt
 ```
 
@@ -28,7 +28,8 @@ pi-jar adds four agent workflows on top of Pi. Each is enforced with Pi's public
 | Active tools | Current tools ∩ `read, bash, grep, find, ls, jar_ask`, plus `write`, `edit`, `jar_plan_submit`. The previous set is restored exactly on exit. |
 | `tool_call` guard | Unknown tools fail closed. `bash` must pass the read-only allowlist (no redirection, substitution, globbing or mutating git/find flags). `write`/`edit` must target a `.md` file whose real path (after resolving symlinks on the nearest existing ancestor and on the file itself) is inside the session's plan directory. |
 | Hidden context | Each run gets `[PI-JAR PLAN MODE · READ ONLY]` with the plan directory, the template and the rule to end with `jar_plan_submit`. It is filtered out of context once plan mode ends. |
-| Submission | `jar_plan_submit` reads at most 64 KB, strips control sequences, requires one `#` title and `## Context`, `## Approach` (with numbered/bulleted steps or `###` step headings), `## Critical files` and `## Verification`. Success ends the turn (`terminate`). |
+| Submission | `jar_plan_submit` reads at most 64 KB, strips control sequences, requires one `#` title and `## Context`, `## Approach` (with numbered/bulleted items or step headings), `## Critical files` and `## Verification`. Success ends the turn (`terminate`). |
+| Checklist scope | The approach preserves numbered items, bullets and leaf step headings in document order. A heading containing tasks groups them; write each deliverable as its own list item. Fenced examples are ignored. Plans over the checklist limit, separate Approach sections, or step titles that collide in the checklist are rejected. If the existing checklist has no room or saving fails, approval does not start implementation. |
 | Reminder | `agent_before_settle` appends a hidden reminder and continues once — at most twice per user prompt — when a completed turn did not submit. Never after an interrupt or error, and never on top of another extension's continuation. |
 
 ### Plan view
