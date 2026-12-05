@@ -79,7 +79,9 @@ export class GoalStore {
       if (event.op === "resume" || event.op === "scope") {
         const { reason: _reason, ...rest } = goal;
         this.value = { ...rest, ...(event.op === "resume" ? { status: "active" as const, rounds: 0 } : {}),
-          requirements: goal.requirements ?? requirements([goal.text]), phase: goal.requirements ? goal.phase : "implement" };
+          requirements: goal.requirements ?? requirements([goal.text]),
+          phase: event.op === "resume" ? (goal.requirements?.length && goal.requirements.every((item) => item.ready) ? "audit" : "implement")
+            : goal.requirements ? goal.phase : "implement" };
         return true;
       }
       const items = goal.requirements;

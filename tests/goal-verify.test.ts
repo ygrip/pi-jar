@@ -16,6 +16,8 @@ test("approved check runs on exact committed contents away from the normal check
     git("-c", "user.name=Pi Jar Test", "-c", "user.email=test@example.com", "-c", "commit.gpgSign=false", "commit", "-m", "candidate");
     const commit = git("rev-parse", "HEAD");
     assert.equal(await goalCandidate(root), commit);
+    const stale = await verifyGoalCheck(root, [process.execPath, "-e", "process.exit(37)"], undefined, "0".repeat(40));
+    assert.deepEqual(stale, { kind: "precondition", error: "verification candidate changed before the check" });
     const check = await verifyGoalCheck(root, [process.execPath, "-e", [
       'const fs = require("node:fs"); const cwd = process.cwd();',
       'if (cwd === process.argv[1] || fs.readFileSync("candidate.txt", "utf8") !== "original") process.exit(2);',

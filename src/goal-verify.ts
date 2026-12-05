@@ -89,7 +89,7 @@ export async function goalCandidate(cwd: string, signal?: AbortSignal): Promise<
   return after.ok && after.output === commit.output ? commit.output : undefined;
 }
 
-export async function verifyGoalCheck(cwd: string, argv: readonly string[], signal?: AbortSignal): Promise<GoalVerificationResult> {
+export async function verifyGoalCheck(cwd: string, argv: readonly string[], signal?: AbortSignal, expectedCommit?: string): Promise<GoalVerificationResult> {
   if (!validCheck(argv)) return { error: "invalid approved check", kind: "precondition" };
   if (process.platform === "win32") return { error: "goal verification currently requires POSIX process-group isolation", kind: "precondition" };
   let commit: string | undefined;
@@ -99,6 +99,7 @@ export async function verifyGoalCheck(cwd: string, argv: readonly string[], sign
     return { error: "could not inspect the Git candidate: " + String(error).slice(0, 300), kind: "precondition" };
   }
   if (!commit) return { error: "verification requires a clean, committed Git candidate", kind: "precondition" };
+  if (expectedCommit && commit !== expectedCommit) return { error: "verification candidate changed before the check", kind: "precondition" };
   let root: string;
   let workingDirectory: string;
   try {
