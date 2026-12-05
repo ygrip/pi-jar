@@ -52,6 +52,10 @@ function harness(maxRounds = 3, save?: (event: GoalEvent) => void) {
   const reports: Array<{ content: string; customType: string }> = [];
   const roleCalls: string[] = [];
   const verificationCalls: string[][] = [];
+  const verificationCommits: Array<string | undefined> = [];
+  const questions: Array<{ title: string; message: string }> = [];
+  let confirm: () => boolean | Promise<boolean> = () => false;
+  let leaf = "first";
   let planActive = false;
   let idle = true;
   let pending = false;
@@ -73,7 +77,8 @@ function harness(maxRounds = 3, save?: (event: GoalEvent) => void) {
     }
   } as unknown as ExtensionAPI;
   const ctx = { cwd: "/fake", hasUI: false, mode: "print", isIdle: () => idle, hasPendingMessages: () => pending,
-    ui: { notify(message: string) { notices.push(message); } } } as unknown as ExtensionContext;
+    signal: new AbortController().signal, sessionManager: { getLeafId: () => leaf },
+    ui: { notify(message: string) { notices.push(message); }, confirm(title: string, message: string) { questions.push({ title, message }); return confirm(); } } } as unknown as ExtensionContext;
   const goals = new GoalStore(save ?? (() => {}));
   const todos = new TodoStore(() => {});
   const roles = { activateTemporaryWithResult: async (role: string) => {
@@ -84,8 +89,9 @@ function harness(maxRounds = 3, save?: (event: GoalEvent) => void) {
   } } as unknown as ModelRoleManager;
   const completed: string[] = [];
   const loop = new GoalLoop(pi, { goals: () => goals, todos: () => todos, roles, planActive: () => planActive, maxRounds: () => maxRounds,
-    candidate: async () => candidate, verifyCheck: async (_cwd, argv) => {
+    candidate: async () => candidate, verifyCheck: async (_cwd, argv, _signal, commit) => {
       verificationCalls.push([...argv]);
+      verificationCommits.push(commit);
       if (verificationFailure) return { error: "failed", kind: verificationFailure };
       return { commit: candidate };
     }, completed: (_ctx, goal) => completed.push(goal.text) });
@@ -94,7 +100,11 @@ function harness(maxRounds = 3, save?: (event: GoalEvent) => void) {
   const tool = (params: object, signal?: AbortSignal) => tools.get(GOAL_TOOL)!.execute("id", params, signal, undefined, ctx);
   const guard = (toolName: string, input: object = {}) => events.get("tool_call")!({ toolName, input }, ctx);
   return { events, commands, ctx, goals, todos, sent, notices, reports, roleCalls, completed, settle, tool, guard,
-    loop, verificationCalls, active: () => active, run: () => events.get("before_agent_start")!({}, ctx),
+    loop, verificationCalls, verificationCommits, questions,
+    setConfirmation: (answer: () => boolean | Promise<boolean>) => { Object.assign(ctx, { hasUI: true }); confirm = answer; },
+    setLeaf: (value: string) => { leaf = value; },
+    finalAuditTurn: () => events.get("turn_end")!({ outcome: "completed", continue: false, message: { role: "assistant", stopReason: "stop" } }, ctx),
+    active: () => active, run: () => events.get("before_agent_start")!({}, ctx),
     setPlan: (value: boolean) => { planActive = value; }, setIdle: (v: boolean) => { idle = v; },
     setPending: (v: boolean) => { pending = v; }, setCandidate: (v: string) => { candidate = v; },
     setVerificationFails: (v: boolean) => { if (v) verificationFailure = "check"; else verificationFailure = undefined; },
@@ -320,6 +330,94 @@ test("resuming a paused audit with an open gap starts implementation, not anothe
   assert.equal(h.goals.current()?.phase, "implement");
   await h.run();
   assert.equal(await h.guard("edit"), undefined);
+});
+
+test("Pi approval binds exact argv and auto-verifies, then settlement completes from receipts", { skip: process.platform === "win32" }, async () => {
+  const h = harness(8);
+  await h.command("Ship it");
+  await h.run();
+  await h.tool({ action: "ready", requirement: "R1" });
+  await h.settle();
+  h.setConfirmation(() => true);
+  const response = await h.tool({ action: "request_check", requirement: "R1", argv: CHECK, reason: "Runs the full regression suite" });
+  assert.equal(response.details.ok, true);
+  assert.equal(h.questions.length, 1);
+  assert.match(h.questions[0]!.message, /Exact command arguments: \["npm","test"\]/);
+  assert.match(h.questions[0]!.message, new RegExp(SHA));
+  assert.deepEqual(h.verificationCalls, [CHECK]);
+  assert.deepEqual(h.verificationCommits, [SHA]);
+  assert.equal(h.goals.current()?.status, "active");
+  await h.finalAuditTurn();
+  assert.equal(h.verificationCalls.length, 1, "never rerun the current receipt");
+  assert.equal(await h.settle(), undefined);
+  assert.equal(h.goals.current()?.status, "complete");
+  assert.match(h.reports.at(-1)!.content, /Goal complete: 1 approved check/);
+});
+
+test("approval is not reused after denial, cancellation, a changed candidate, or a changed branch", { skip: process.platform === "win32" }, async () => {
+  for (const scenario of ["no", "cancel", "commit", "branch"] as const) {
+    const h = harness();
+    await h.command("Ship it");
+    await h.run();
+    await h.tool({ action: "ready", requirement: "R1" });
+    await h.settle();
+    const controller = new AbortController();
+    h.setConfirmation(() => {
+      if (scenario === "cancel") controller.abort();
+      if (scenario === "commit") h.setCandidate("b".repeat(40));
+      if (scenario === "branch") h.setLeaf("second");
+      return scenario !== "no";
+    });
+    const result = await h.tool({ action: "request_check", requirement: "R1", argv: CHECK, approved: true }, controller.signal);
+    assert.equal(result.details.ok, false, scenario);
+    assert.deepEqual(h.verificationCalls, [], scenario);
+    assert.equal(h.goals.current()?.requirements?.[0]?.check, undefined, scenario);
+    if (scenario === "no") assert.equal(h.goals.current()?.status, "paused");
+  }
+});
+
+test("approved checks run when the auditor forgets verify, and a real failure reopens implementation", async () => {
+  for (const fails of [false, true]) {
+    const h = harness(8);
+    await h.command("Ship it");
+    await h.run();
+    await h.command('check R1 ["npm","test"]');
+    await h.tool({ action: "ready", requirement: "R1" });
+    await h.settle();
+    h.setVerificationFails(fails);
+    await h.finalAuditTurn();
+    assert.deepEqual(h.verificationCalls, [CHECK]);
+    assert.equal(h.goals.current()?.requirements?.[0]?.ready, !fails);
+    const continuation = await h.settle();
+    if (fails) {
+      assert.equal(continuation?.continue, true);
+      assert.equal(h.goals.current()?.phase, "implement");
+    } else {
+      assert.equal(continuation, undefined);
+      assert.equal(h.goals.current()?.status, "complete");
+    }
+  }
+});
+
+test("parallel or headless check requests cannot invent approval", { skip: process.platform === "win32" }, async () => {
+  const h = harness();
+  await h.command("Ship it");
+  await h.run();
+  await h.tool({ action: "ready", requirement: "R1" });
+  await h.settle();
+  const request = { action: "request_check", requirement: "R1", argv: CHECK };
+  assert.equal((await h.tool(request)).details.ok, false);
+  assert.deepEqual(h.questions, []);
+  let answer!: (value: boolean) => void;
+  h.setConfirmation(() => new Promise(resolve => { answer = resolve; }));
+  const pending = h.tool(request);
+  await Promise.resolve();
+  assert.equal((await h.tool(request)).details.ok, false);
+  assert.equal(h.questions.length, 1);
+  assert.equal((await h.tool({ action: "verify" })).details.ok, false);
+  answer(true);
+  assert.equal((await pending).details.ok, true);
+  assert.deepEqual(h.verificationCalls, [CHECK]);
 });
 
 test("resume is single-flight for restored active/idle, busy, and queued sessions", async () => {
