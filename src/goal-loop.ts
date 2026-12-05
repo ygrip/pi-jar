@@ -15,6 +15,7 @@ export const GOAL_TOOL = "jar_goal";
 export const DEFAULT_GOAL_ROUNDS = 8;
 const CONTEXT_TYPE = "pi-jar.goal-context";
 const CONTINUATION_TYPE = "pi-jar.goal-continuation";
+const STATUS_TYPE = "pi-jar.goal-status";
 const WRITE_TOOLS = new Set(["write", "edit"]);
 /** Open tasks listed in each continuation; the rest is one jar_todo call away. */
 const AUDIT_TOOLS = new Set(["read", "grep", "find", "ls", GOAL_TOOL]);
@@ -36,6 +37,12 @@ export interface GoalLoopOptions {
 const scopeLines = (goal: Goal) => goal.requirements?.map((item) =>
   `[${item.evidence ? "verified" : item.ready ? "ready" : "open"}] ${item.id} ${item.text}${item.check ? " (approved check)" : " (no approved check)"}${item.evidence ? " receipt " + item.evidence.id + " @ " + item.evidence.commit : ""}`
 ).join("\n") ?? "(scope not yet restored)";
+
+const readyForAudit = (goal: Goal) => !!goal.requirements?.length && goal.requirements.every((item) => item.ready);
+const missingChecks = (goal: Goal) => goal.requirements?.filter((item) => !item.check).map((item) => item.id) ?? [];
+const checkUsage = (id = "R1") => `/goal check-resume ${id} ["command","arg"]`;
+const approvalNeeded = (ids: readonly string[]) =>
+  `No approved verification command for ${ids.join(", ")}. Use ${checkUsage(ids[0])} with the exact command arguments you reviewed. This resumes when the last missing check is approved. Plain chat never approves commands.`;
 
 /** One-line goal progress for the footer and welcome card. */
 export function goalProgress(goal: Goal | undefined, _todos: readonly Todo[], maxRounds = DEFAULT_GOAL_ROUNDS): string | undefined {
@@ -85,11 +92,37 @@ export class GoalLoop {
   }
 
   /** Pause automation (for example when plan mode starts). */
-  pause(ctx: ExtensionContext | undefined, reason: string): void {
+  pause(ctx: ExtensionContext | undefined, reason: string, next = "/goal resume"): void {
     const store = this.options.goals();
     if (!store?.isActive()) return;
     if (!store.setStatus("paused", { reason })) { this.failClosed(ctx); return; }
-    if (ctx) { ctx.ui.notify("◎ Goal paused · " + reason + " · /goal resume", "info"); this.options.changed?.(ctx); }
+    if (ctx) { ctx.ui.notify(["◎ Goal paused", reason, next].filter(Boolean).join(" · "), "info"); this.options.changed?.(ctx); }
+  }
+
+  /** Visible in the transcript, including remote clients, without starting a model turn. */
+  private report(ctx: ExtensionContext, message: string, remote = message): void {
+    try { this.pi.sendMessage({ customType: STATUS_TYPE, content: message, display: true, details: { remote } }, { triggerTurn: false }); }
+    catch { ctx.ui.notify(message, "info"); }
+  }
+
+  private resume(ctx: ExtensionContext, store: GoalStore): void {
+    const goal = store.current();
+    if (!goal || (goal.status !== "paused" && goal.status !== "active")) {
+      this.report(ctx, goal ? "Goal is " + goal.status : "No goal to resume");
+      return;
+    }
+    if (!this.canDispatch(ctx)) {
+      this.report(ctx, "Goal cannot resume while Pi is busy, plan mode is open, or goal state failed to save.");
+      return;
+    }
+    const missing = missingChecks(goal);
+    if (goal.phase === "audit" && readyForAudit(goal) && missing.length) {
+      this.report(ctx, approvalNeeded(missing));
+      return;
+    }
+    if (!store.resume()) { this.failClosed(ctx); return; }
+    this.options.changed?.(ctx);
+    this.dispatch(ctx, `[PI-JAR GOAL ${goal.id}] Resume work on the active goal: ` + goal.text);
   }
 
   private failClosed(ctx: ExtensionContext | undefined): void {
@@ -153,14 +186,15 @@ export class GoalLoop {
       "Commit the candidate only within user authorization. Do not report success from a dirty checkout.",
       "Audit is read-only. Use jar_goal verify with an ID to run only its human-approved check.",
       "If audit finds a gap, call jar_goal gap with the existing requirement ID (optional additional requirement text). It reopens the item for a later implementation turn.",
-      "Complete only with all actual verification receipt IDs on the current commit. If no approved check or user action is needed, call jar_goal block."
+      "Missing verification approval does not block implementation. Build each open requirement first. In audit, report any actual gaps; never reopen an item just because its check is missing.",
+      "Complete only with all actual verification receipt IDs on the current commit. If a check is missing, show an exact /goal check-resume command only if you can identify a real verifier for that requirement. Otherwise explain what verifier is missing. The audit will pause automatically for approval. Use jar_goal block only for other blockers requiring the user."
     ].filter(Boolean).join("\n");
   }
 
   private nextMessage(goal: Goal, round: number, audit: boolean): string {
     return [
       `[PI-JAR GOAL ${goal.id} · ${audit ? "audit" : "implement"} · round ${round}/${this.maxRounds()}]`,
-      audit ? "Inspect the goal without changing files. Run its approved checks with jar_goal verify; if a check is missing, report the blocker. Do not infer pass from text."
+      audit ? "Inspect the goal without changing files. Run its approved checks with jar_goal verify; if a check is missing, report the exact verifier needed without blocking other checks or inferring a pass. Do not infer pass from text."
         : "Continue until each open requirement is implemented. Prepare a clean commit only if authorized; otherwise report the blocker. Then call jar_goal ready for each implemented item.",
       "Use jar_goal get for the complete requirement list."
     ].join("\n");
@@ -193,7 +227,7 @@ export class GoalLoop {
     if (this.failedPersistence || this.verifying || !store || !goal || goal.status !== "active" || goal.phase !== "audit" || !item?.ready) {
       return { ok: false, message: "Verification needs an active audit and a ready requirement." };
     }
-    if (!item.check) return { ok: false, message: "No approved check for " + requirement + ". Ask the user to approve argv with /goal check " + requirement + " [\"command\",\"arg\"]." };
+    if (!item.check) return { ok: false, message: "No approved check for " + requirement + ". " + approvalNeeded([requirement]) };
     if (item.evidence && !store.invalidate(goal.id, requirement)) { this.failClosed(ctx); return { ok: false, message: "Could not invalidate the previous receipt." }; }
     const attempt = store.current();
     this.verifying = true;
@@ -265,10 +299,18 @@ export class GoalLoop {
         if (params.action === "get") {
           return result(!!goal, goal ? [
             "Goal: " + goal.text, `Status: ${goal.status} · phase ${goal.phase} · round ${goal.rounds}/${this.maxRounds()}`,
-            this.roleLabel ?? "", scopeLines(goal)
+            this.roleLabel ?? "", goal.reason ? "Pause reason: " + goal.reason : "", scopeLines(goal)
           ].filter(Boolean).join("\n") : "No goal is set.");
         }
-        if (this.failedPersistence || !store || !goal || goal.status !== "active") return result(false, "No writable active goal.");
+        if (this.failedPersistence) return result(false, "Goal state did not save. Reopen the session and inspect /goal status.");
+        if (!store || !goal) return result(false, "No goal is set.");
+        if (goal.status === "paused") {
+          const missing = missingChecks(goal);
+          const next = goal.phase === "audit" && readyForAudit(goal) && missing.length
+            ? approvalNeeded(missing) : "The owner can use /goal resume when ready.";
+          return result(false, ["The goal is paused and read-only.", goal.reason, next].filter(Boolean).join(" "));
+        }
+        if (goal.status !== "active") return result(false, "The goal is " + goal.status + ".");
         if (params.action === "complete") {
           const error = await this.complete(ctx, params.receipts ?? [], signal);
           return result(!error, error ?? "Goal marked complete.", !error);
@@ -293,13 +335,13 @@ export class GoalLoop {
       renderCall(args, theme) { return new Text(theme.fg("toolTitle", theme.bold("goal")) + " " + theme.fg("accent", String(args.action)), 0, 0); },
       renderResult(result, _options, theme) {
         const details = result.details as { action?: string; ok?: boolean } | undefined;
-        const label = details?.action === "complete" ? (details.ok ? "◎ goal complete" : "not complete yet") : details?.action === "block" ? "goal paused for you" : progress() ?? "no goal";
+        const label = details?.action === "complete" ? (details.ok ? "◎ goal complete" : "not complete yet") : details?.action === "block" ? (details.ok ? "goal paused for you" : "goal not changed") : progress() ?? "no goal";
         return new Text(theme.fg(details?.ok === false ? "warning" : "success", label), 0, 0);
       }
     });
 
     this.pi.registerCommand("goal", {
-      description: "Scoped goal mode: /goal <outcome>, pause, resume, clear, status, check R1 [argv]",
+      description: "Scoped goal mode: /goal <outcome>, pause, resume, clear, status, check R1 [argv], check-resume R1 [argv]",
       handler: async (args, ctx) => {
         const store = this.options.goals();
         if (!store) { ctx.ui.notify("Goal state is unavailable before the session starts", "warning"); return; }
@@ -312,30 +354,25 @@ export class GoalLoop {
           return;
         }
         if (verb === "pause") { this.pause(ctx, "paused by you"); return; }
-        const check = /^check\s+(R\d+)\s+([\s\S]+)$/i.exec(raw);
+        const check = /^(check(?:-resume)?)\s+(R\d+)\s+([\s\S]+)$/i.exec(raw);
         if (check) {
-          if (!this.canDispatch(ctx)) { ctx.ui.notify("Wait for the goal to settle before approving a check.", "warning"); return; }
+          if (!this.canDispatch(ctx)) { this.report(ctx, "Wait for the goal to settle before approving a check."); return; }
           let argv: unknown;
-          try { argv = JSON.parse(check[2]!); } catch { /* report below */ }
-          const requirement = check[1]!.toUpperCase();
-          if (!validCheck(argv)) { ctx.ui.notify('Use /goal check R1 ["command","arg"] without secrets.', "warning"); return; }
-          if (!store.approveCheck(requirement, argv)) { ctx.ui.notify("Could not record the check for that goal requirement.", "warning"); return; }
-          ctx.ui.notify(`Check approved for ${requirement} in a detached checkout. This is not an OS security sandbox. Use /goal resume when ready.`, "info");
-          this.options.changed?.(ctx);
+          try { argv = JSON.parse(check[3]!); } catch { /* report below */ }
+          const requirement = check[2]!.toUpperCase();
+          if (!validCheck(argv)) { this.report(ctx, 'Use ' + checkUsage() + ' with real arguments and no secrets.'); return; }
+          if (!store.approveCheck(requirement, argv)) { this.report(ctx, "Could not record the check for that goal requirement."); return; }
+          const andResume = check[1]!.toLowerCase() === "check-resume";
+          this.report(ctx, `Check approved for ${requirement}. It runs in a detached Git worktree, not an OS sandbox.`
+            + (andResume ? "" : " Use /goal resume when ready."));
+          if (andResume) this.resume(ctx, store);
+          else this.options.changed?.(ctx);
           return;
         }
-        if (verb === "check" || verb.startsWith("check ")) {
-          ctx.ui.notify('Use /goal check R1 ["command","arg"] without secrets.', "warning"); return;
+        if (/^check(?:-resume)?(?:\s|$)/.test(verb)) {
+          this.report(ctx, 'Use ' + checkUsage() + ' with real arguments and no secrets.'); return;
         }
-        if (verb === "resume") {
-          const goal = store.current();
-          if (!goal || (goal.status !== "paused" && goal.status !== "active")) { ctx.ui.notify(goal ? "Goal is " + goal.status : "No goal to resume", "info"); return; }
-          if (!this.canDispatch(ctx)) { ctx.ui.notify("Goal cannot resume while Pi is busy, has pending work, or failed to save state.", "warning"); return; }
-          if (!store.resume()) { this.failClosed(ctx); return; }
-          this.options.changed?.(ctx);
-          this.dispatch(ctx, `[PI-JAR GOAL ${goal.id}] Resume work on the active goal: ` + goal.text);
-          return;
-        }
+        if (verb === "resume") { this.resume(ctx, store); return; }
         if (!raw || verb === "status") {
           if (!raw && !store.text() && ctx.hasUI && ctx.mode === "tui") {
             const edited = (await ctx.ui.editor("◎ New goal", ""))?.trim();
@@ -343,7 +380,12 @@ export class GoalLoop {
             return;
           }
           const goal = store.current();
-          ctx.ui.notify(goal ? [goal.text, this.progress(), scopeLines(goal), this.failedPersistence ? "State save failed; reopen this session." : undefined].filter(Boolean).join("\n") : "No goal. Use /goal <outcome>.", "info");
+          const missing = goal && goal.status === "paused" && goal.phase === "audit" && readyForAudit(goal) ? missingChecks(goal) : [];
+          this.report(ctx, goal ? [goal.text, this.progress(), scopeLines(goal), missing.length ? approvalNeeded(missing) : undefined,
+            this.failedPersistence ? "State save failed; reopen this session." : undefined].filter(Boolean).join("\n") : "No goal. Use /goal <outcome>.",
+            goal ? [`Goal ${goal.status} · phase ${goal.phase} · round ${goal.rounds}/${this.maxRounds()}`,
+              missing.length ? approvalNeeded(missing) : undefined,
+              this.failedPersistence ? "State save failed; reopen this session." : undefined].filter(Boolean).join("\n") : "No goal. Use /goal <outcome>.");
           return;
         }
         await this.start(ctx, raw);
@@ -398,7 +440,7 @@ export class GoalLoop {
       // at the front of the prompt, so once offered it stays for the session instead of toggling per goal.
       if (goal && goal.status !== "complete") this.goalToolOffered = true;
       setToolActive(this.pi, GOAL_TOOL, this.goalToolOffered);
-      if (!goal || goal.status === "complete") return;
+      if (goal?.status !== "active") return;
       if (goal.status === "active" && !this.options.planActive() && !this.failedPersistence) {
         try { await this.useRole(goal.phase === "audit" ? "advisor" : "implement", ctx); }
         catch { this.pause(ctx, "could not activate the goal role"); return; }
@@ -410,7 +452,7 @@ export class GoalLoop {
     // previous run uncached. Repeated identical context is sent once; a finished goal drops all.
     this.pi.on("context", async (event) => {
       const goal = this.goal();
-      const active = !!goal && goal.status !== "complete";
+      const active = goal?.status === "active";
       const belongsToGoal = (message: unknown): boolean => {
         const content = (message as { content?: unknown }).content;
         if (typeof content !== "string" || !goal) return false;
@@ -420,7 +462,8 @@ export class GoalLoop {
       };
       const messages = projectWorkflowMessages(event.messages, {
         [CONTEXT_TYPE]: { keep: active, dedupe: true, keepMessage: belongsToGoal },
-        [CONTINUATION_TYPE]: { keep: active, keepMessage: belongsToGoal }
+        [CONTINUATION_TYPE]: { keep: active, keepMessage: belongsToGoal },
+        [STATUS_TYPE]: { keep: false }
       });
       if (messages) return { messages };
     });
@@ -434,8 +477,16 @@ export class GoalLoop {
         return;
       }
       if (event.continue || this.prompting) return;
+      const audit = readyForAudit(goal);
+      const missing = missingChecks(goal);
+      // Give audit a read-only turn to find real gaps and run approved checks.
+      // If all items are still ready, an approval gap cannot be fixed by more model calls.
+      if (audit && goal.phase === "audit" && missing.length) {
+        this.pause(ctx, "Awaiting verification approval", "");
+        if (!this.failedPersistence) this.report(ctx, approvalNeeded(missing));
+        return;
+      }
       if (goal.rounds >= this.maxRounds()) { this.pause(ctx, `reached ${this.maxRounds()} automatic rounds`); return; }
-      const audit = !!goal.requirements?.length && goal.requirements.every((item) => item.ready);
       const round = goal.rounds + 1;
       if (!store.setRound(round, audit ? "audit" : "implement")) { this.failClosed(ctx); return; }
       // This latch changes only at native run boundaries, not inside a block/complete/gap tool batch.

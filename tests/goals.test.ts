@@ -49,6 +49,7 @@ function harness(maxRounds = 3, save?: (event: GoalEvent) => void) {
   const tools = new Map<string, { execute: (...args: any[]) => Promise<any> }>();
   const sent: string[] = [];
   const notices: string[] = [];
+  const reports: Array<{ content: string; customType: string }> = [];
   const roleCalls: string[] = [];
   const verificationCalls: string[][] = [];
   let planActive = false;
@@ -65,7 +66,11 @@ function harness(maxRounds = 3, save?: (event: GoalEvent) => void) {
     getActiveTools: () => [...active],
     setActiveTools: (names: string[]) => { active = [...names]; },
     getAllTools: () => [...tools.keys()].map((name) => ({ name })),
-    sendMessage(message: { content: string }, options: { triggerTurn: boolean }) { assert.equal(options.triggerTurn, true); sent.push(message.content); }
+    sendMessage(message: { content: string; customType: string; display: boolean }, options: { triggerTurn: boolean }) {
+      assert.equal(message.display, !options.triggerTurn);
+      if (options.triggerTurn) sent.push(message.content);
+      else reports.push(message);
+    }
   } as unknown as ExtensionAPI;
   const ctx = { cwd: "/fake", hasUI: false, mode: "print", isIdle: () => idle, hasPendingMessages: () => pending,
     ui: { notify(message: string) { notices.push(message); } } } as unknown as ExtensionContext;
@@ -88,7 +93,7 @@ function harness(maxRounds = 3, save?: (event: GoalEvent) => void) {
   const settle = (outcome = "completed", extra: object = {}) => events.get("agent_before_settle")!({ outcome, continue: false, entries: [], context: { canContinue: true }, ...extra }, ctx);
   const tool = (params: object, signal?: AbortSignal) => tools.get(GOAL_TOOL)!.execute("id", params, signal, undefined, ctx);
   const guard = (toolName: string, input: object = {}) => events.get("tool_call")!({ toolName, input }, ctx);
-  return { events, commands, ctx, goals, todos, sent, notices, roleCalls, completed, settle, tool, guard,
+  return { events, commands, ctx, goals, todos, sent, notices, reports, roleCalls, completed, settle, tool, guard,
     loop, verificationCalls, active: () => active, run: () => events.get("before_agent_start")!({}, ctx),
     setPlan: (value: boolean) => { planActive = value; }, setIdle: (v: boolean) => { idle = v; },
     setPending: (v: boolean) => { pending = v; }, setCandidate: (v: string) => { candidate = v; },
@@ -233,6 +238,88 @@ test("verification failure category determines whether readiness is reopened", a
     if (kind === "check") assert.equal(h.goals.current()?.status, "active", kind);
     else assert.equal(h.goals.current()?.status, "paused", kind);
   }
+});
+
+test("implementation and audit gaps can advance without an approved verifier", async () => {
+  const h = harness(8);
+  await h.loop.start(h.ctx, "Ship the milestones", ["First", "Second"], "pinned plan");
+  await h.run();
+  await h.tool({ action: "ready", requirement: "R1" });
+  assert.equal((await h.settle()).continue, true);
+  assert.equal(h.goals.current()?.phase, "implement");
+  await h.tool({ action: "ready", requirement: "R2" });
+  assert.equal((await h.settle()).continue, true);
+  assert.equal(h.goals.current()?.phase, "audit");
+  assert.equal((await h.tool({ action: "gap", requirement: "R2" })).details.ok, true);
+  assert.equal((await h.guard("edit"))?.block, true, "a gap does not release the current audit fence");
+  assert.equal((await h.settle()).continue, true);
+  assert.equal(h.goals.current()?.phase, "implement");
+  assert.deepEqual(h.reports, []);
+});
+
+test("audit pauses once for exact approvals, and the last explicit check resumes the same goal", async () => {
+  const log: GoalEvent[] = [];
+  const h = harness(8, (event) => log.push(event));
+  await h.loop.start(h.ctx, "Ship the milestones", ["First", "Second", "Third"], "pinned plan");
+  await h.run();
+  await h.command('check R1 ["npm","test"]');
+  for (const requirement of ["R1", "R2", "R3"]) await h.tool({ action: "ready", requirement });
+  assert.equal((await h.settle()).continue, true, "one audit turn can use available approved checks");
+  const verified = await h.tool({ action: "verify", requirement: "R1" });
+  assert.equal(verified.details.ok, true);
+  assert.equal((await h.tool({ action: "verify", requirement: "R2", argv: ["unapproved"] })).details.ok, false);
+  assert.equal(await h.settle(), undefined);
+  await h.events.get("agent_settled")!({ aborted: false }, h.ctx);
+  const paused = h.goals.current()!;
+  assert.equal(paused.status, "paused");
+  assert.match(paused.reason!, /Awaiting verification approval/);
+  assert.match(h.reports.at(-1)!.content, /R2, R3.*\/goal check-resume/);
+  assert.equal(await h.settle(), undefined);
+  assert.equal(h.reports.length, 2, "no repeated notice for an already paused goal");
+  const restored = new GoalStore(() => {});
+  restored.restore(log.map(data => ({ type: "custom", customType: GOAL_ENTRY, data })));
+  assert.deepEqual(restored.current(), paused, "needs-approval state and earlier receipt survive reload");
+
+  await h.events.get("input")!({ source: "extension", text: "Full milestone E2E" }, h.ctx);
+  assert.equal(await h.run(), undefined, "ordinary remote chat must not inject an active goal contract");
+  assert.equal((await h.tool({ action: "block", reason: "try again" })).details.ok, false);
+  await h.command("resume");
+  assert.equal(h.sent.length, 1);
+  assert.match(h.reports.at(-1)!.content, /R2, R3/);
+  assert.deepEqual(h.goals.current(), paused);
+  const ordinary = { role: "user", content: "hello" };
+  const projection = await h.events.get("context")!({ messages: [h.reports.at(-1), ordinary] }, h.ctx);
+  assert.deepEqual(projection.messages, [ordinary], "display-only guidance is never included in model context");
+
+  await h.command("check-resume R2 bad-json");
+  assert.equal(h.goals.current()?.requirements?.[1]?.check, undefined);
+  await h.command('check-resume R2 ["go","test","./..."]');
+  assert.equal(h.goals.current()?.status, "paused");
+  assert.match(h.reports.at(-1)!.content, /for R3\./);
+  assert.equal(h.sent.length, 1);
+  await Promise.all([h.command('check-resume R3 ["go","vet","./..."]'), h.command("resume")]);
+  assert.equal(h.sent.length, 2, "single native continuation");
+  assert.deepEqual(h.verificationCalls, [CHECK], "approval does not itself execute the command");
+  assert.equal(h.goals.current()?.id, paused.id);
+  assert.equal(h.goals.current()?.phase, "audit");
+  assert.deepEqual(h.goals.current()?.requirements?.[0]?.evidence, paused.requirements?.[0]?.evidence);
+  assert.equal((await h.tool({ action: "verify", requirement: "R2" })).details.ok, true);
+  assert.equal((await h.tool({ action: "verify", requirement: "R3" })).details.ok, true);
+  const receipts = h.goals.current()!.requirements!.map(item => item.evidence!.id);
+  assert.equal((await h.tool({ action: "complete", receipts })).details.ok, true);
+});
+
+test("resuming a paused audit with an open gap starts implementation, not another read-only audit", async () => {
+  const h = harness();
+  h.goals.set("Fix a real gap");
+  h.goals.ready("R1");
+  h.goals.setRound(1, "audit");
+  h.goals.gap("R1");
+  h.goals.setStatus("paused", { reason: "interrupted" });
+  await h.command("resume");
+  assert.equal(h.goals.current()?.phase, "implement");
+  await h.run();
+  assert.equal(await h.guard("edit"), undefined);
 });
 
 test("resume is single-flight for restored active/idle, busy, and queued sessions", async () => {
