@@ -102,10 +102,16 @@ export class GoalLoop {
     if (ctx) { ctx.ui.notify(["◎ Goal paused", reason, next].filter(Boolean).join(" · "), "info"); this.options.changed?.(ctx); }
   }
 
-  /** Visible in the transcript, including remote clients, without starting a model turn. */
+  /** Keep local display and the redacted Companion event independent; neither starts a model turn. */
   private report(ctx: ExtensionContext, message: string, remote = message): void {
     try { this.pi.sendMessage({ customType: STATUS_TYPE, content: message, display: true, details: { remote } }, { triggerTurn: false }); }
-    catch { ctx.ui.notify(message, "info"); }
+    catch {
+      try { ctx.ui.notify(message, "info"); } catch { /* display may be unavailable headlessly */ }
+    }
+    // Pi does not dispatch extension message_end for display-only custom messages.
+    // Only the caller's remote-safe text crosses the sibling extension boundary.
+    try { this.pi.events?.emit("companion:goal-status", { text: remote }); }
+    catch { /* Companion is optional; delivery cannot affect goal state */ }
   }
 
   private resume(ctx: ExtensionContext, store: GoalStore): void {

@@ -50,6 +50,8 @@ function harness(maxRounds = 3, save?: (event: GoalEvent) => void) {
   const sent: string[] = [];
   const notices: string[] = [];
   const reports: Array<{ content: string; customType: string }> = [];
+  const companionEvents: Array<{ channel: string; payload: unknown }> = [];
+  let failDisplay = false;
   const roleCalls: string[] = [];
   const verificationCalls: string[][] = [];
   const verificationCommits: Array<string | undefined> = [];
@@ -70,9 +72,11 @@ function harness(maxRounds = 3, save?: (event: GoalEvent) => void) {
     getActiveTools: () => [...active],
     setActiveTools: (names: string[]) => { active = [...names]; },
     getAllTools: () => [...tools.keys()].map((name) => ({ name })),
+    events: { emit(channel: string, payload: unknown) { companionEvents.push({ channel, payload }); } },
     sendMessage(message: { content: string; customType: string; display: boolean }, options: { triggerTurn: boolean }) {
       assert.equal(message.display, !options.triggerTurn);
       if (options.triggerTurn) sent.push(message.content);
+      else if (failDisplay) throw new Error("transcript unavailable");
       else reports.push(message);
     }
   } as unknown as ExtensionAPI;
@@ -99,7 +103,7 @@ function harness(maxRounds = 3, save?: (event: GoalEvent) => void) {
   const settle = (outcome = "completed", extra: object = {}) => events.get("agent_before_settle")!({ outcome, continue: false, entries: [], context: { canContinue: true }, ...extra }, ctx);
   const tool = (params: object, signal?: AbortSignal) => tools.get(GOAL_TOOL)!.execute("id", params, signal, undefined, ctx);
   const guard = (toolName: string, input: object = {}) => events.get("tool_call")!({ toolName, input }, ctx);
-  return { events, commands, ctx, goals, todos, sent, notices, reports, roleCalls, completed, settle, tool, guard,
+  return { events, commands, ctx, goals, todos, sent, notices, reports, companionEvents, failDisplay: () => { failDisplay = true; }, roleCalls, completed, settle, tool, guard,
     loop, verificationCalls, verificationCommits, questions,
     setConfirmation: (answer: () => boolean | Promise<boolean>) => { Object.assign(ctx, { hasUI: true }); confirm = answer; },
     setLeaf: (value: string) => { leaf = value; },
@@ -501,4 +505,22 @@ test("unfinished scratch tasks alone do not start the goal loop", async () => {
   assert.equal(store.set("Long " + "x".repeat(98)), true);
   assert.match(goalProgress(store.current(), h.todos.all()) ?? "", /0\/1 verified/);
   assert.doesNotMatch(goalProgress(store.current(), h.todos.all()) ?? "", /x{90}/);
+});
+
+
+test("goal status emits only redacted Companion text even if local display fails, without a model turn", async () => {
+  const h = harness();
+  await h.command("private objective");
+  assert.ok(h.goals.approveCheck("R1", ["echo", "private-check-argument"]));
+  await h.run();
+  h.sent.length = 0;
+  await h.command("status");
+  assert.match(h.reports.at(-1)?.content ?? "", /private objective/);
+  const expected = { channel: "companion:goal-status", payload: { text: "Goal active · phase implement · round 0/3" } };
+  assert.deepEqual(h.companionEvents, [expected]);
+  h.failDisplay();
+  await h.command("status");
+  assert.deepEqual(h.companionEvents, [expected, expected]);
+  assert.match(h.notices.at(-1) ?? "", /private objective/);
+  assert.deepEqual(h.sent, []);
 });
