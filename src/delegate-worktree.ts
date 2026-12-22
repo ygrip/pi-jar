@@ -17,8 +17,8 @@ import {
 } from "node:fs";
 import { chmod, mkdir, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { homedir, tmpdir } from "node:os";
-import { fileURLToPath } from "node:url";
+import { tmpdir } from "node:os";
+import { toolPath, toolPathCandidates } from "./tool-paths.ts";
 import { MAX_TRACKED_BYTES, type ChangeTracker } from "./changes.ts";
 
 /** Present only in writable delegated children. The child extension treats this as its filesystem boundary. */
@@ -62,23 +62,9 @@ const inside = (root: string, candidate: string): boolean => {
   return rel === "" || (rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel));
 };
 
-/** Normalize Pi tool path spellings before applying the filesystem boundary. */
+/** Normalize the first native tool candidate for display and diagnostics. */
 export function normalizeWorkspacePath(cwd: string, value: string): string | null {
-  try {
-    let path = value.replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, " ");
-    if (path.startsWith("@")) path = path.slice(1);
-    if (process.platform === "win32" && !path.includes("\\") && !path.startsWith("//")) {
-      const drive = path.match(/^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i);
-      if (drive) path = `${drive[1]!.toUpperCase()}:\\${drive[2]?.replaceAll("/", "\\") ?? ""}`;
-    }
-    // Match Pi exactly: single-slash file: spellings are literal relative filenames.
-    if (path.startsWith("file://")) path = fileURLToPath(path);
-    if (path === "~") path = homedir();
-    else if (path.startsWith("~/") || (process.platform === "win32" && path.startsWith("~\\"))) path = join(homedir(), path.slice(2));
-    else if (path.startsWith("~")) return null;
-    if (!path || path.includes("\0")) return null;
-    return resolve(cwd, path);
-  } catch { return null; }
+  return toolPath(cwd, value) ?? null;
 }
 
 const statIfPresent = (path: string): Stats | null => {
@@ -110,18 +96,8 @@ const safeFilePath = (root: string, rel: string): boolean => {
 
 /** Resolve existing and dangling symlinks, and deny Git administrative paths. */
 export function workspacePathAllowed(root: string, cwd: string, value: string, readFallbacks = false): boolean {
-  if (readFallbacks) {
-    const path = normalizeWorkspacePath(cwd, value);
-    if (!path) return false;
-    // Pi read tries these alternate spellings after a missing exact path. Check every possible
-    // target, including dangling links, rather than guarding a spelling the reader won't use.
-    const nfd = path.normalize("NFD");
-    const variants = new Set([path, path.replace(/ (AM|PM)\./gi, "\u202f$1."), nfd,
-      path.replace(/'/g, "\u2019"), nfd.replace(/'/g, "\u2019")]);
-    return [...variants].every((variant) => canonicalWorkspacePathAllowed(root, variant));
-  }
-  const path = normalizeWorkspacePath(cwd, value);
-  return path !== null && canonicalWorkspacePathAllowed(root, path);
+  const candidates = toolPathCandidates(cwd, value, readFallbacks);
+  return !!candidates && candidates.every(candidate => canonicalWorkspacePathAllowed(root, candidate));
 }
 
 function canonicalWorkspacePathAllowed(root: string, lexical: string): boolean {

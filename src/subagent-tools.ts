@@ -102,7 +102,7 @@ export function worktreeToolViolation(root: string, cwd: string, name: string, a
   const input = args && typeof args === "object" ? args as Record<string, unknown> : {};
   const validate = (value: unknown): string | undefined => {
     const grantedRead = name === "read" && typeof value === "string" && skillRoots.some(skill => workspacePathAllowed(skill, cwd, value, true));
-    if (typeof value !== "string" || !value || (!workspacePathAllowed(root, cwd, value, name === "read") && !grantedRead)) {
+    if (typeof value !== "string" || !value || (!workspacePathAllowed(root, cwd, value, name !== "write") && !grantedRead)) {
       return "Sandboxed worktree subagent cannot access outside its workspace or use an invalid path: " + String(value);
     }
   };

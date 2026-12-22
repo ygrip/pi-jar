@@ -13,24 +13,12 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Box, Container, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { toolPath, toolPathCandidates } from "./tool-paths.ts";
 
 interface ReadStubDetails { unchangedSinceRead: number }
 const isReadStub = (details: unknown): details is ReadStubDetails => !!details && typeof details === "object"
   && typeof (details as ReadStubDetails).unchangedSinceRead === "number";
 
-/** Match Pi's native read path spelling without probing the filesystem. */
-function resolveToolPath(path: string, cwd: string): string | undefined {
-  let value = path.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ");
-  if (value.startsWith("@")) value = value.slice(1);
-  if (value === "~" || value.startsWith("~/")) value = join(homedir(), value.slice(2));
-  else if (value.startsWith("file://")) {
-    try { value = fileURLToPath(value); } catch { return undefined; }
-  }
-  return resolve(cwd, value);
-}
 function readRangeKey(offset: unknown, limit: unknown): string | undefined {
   const start = offset === undefined ? 1 : typeof offset === "number" ? Math.max(offset, 1) : undefined;
   if (start === undefined || (limit !== undefined && typeof limit !== "number")) return undefined;
@@ -233,7 +221,7 @@ class ReadMemory {
 
 /** A regular file's resolved path, size and revision (Pi's own dev:ino:size:mtime:ctime file key). */
 async function inspectFile(path: string, cwd: string): Promise<{ file: string; size: number; revision: string } | undefined> {
-  const file = resolveToolPath(path, cwd);
+  const file = toolPath(cwd, path);
   if (!file) return undefined;
   try {
     const stats = await stat(file, { bigint: true });
@@ -271,9 +259,10 @@ export function installCompactBuiltinTools(pi: ExtensionAPI, { readCache }: Comp
     pi.on("session_compact", () => memory.clear());
     pi.on("session_tree", () => memory.clear());
   }
-  const forget = (path: string, ctx: ExtensionContext) => {
-    const file = resolveToolPath(path, ctx.cwd);
-    if (file) memory?.forget(file);
+  const forget = (path: string, ctx: ExtensionContext, existing: boolean) => {
+    const candidates = toolPathCandidates(ctx.cwd, path, existing);
+    if (!candidates) { memory?.clear(); return; }
+    for (const file of candidates) memory?.forget(file);
   };
 
   const readParameters = Type.Object({
@@ -364,7 +353,7 @@ export function installCompactBuiltinTools(pi: ExtensionAPI, { readCache }: Comp
     promptSnippet: "Precise exact-text file edits",
     promptGuidelines: ["Batch all changes to one file into one edit call (several edits[] entries); keep each oldText minimal but unique."],
     execute(id, params, signal, onUpdate, ctx) {
-      return edit.execute(id, params, signal, onUpdate, ctx).finally(() => forget(params.path, ctx));
+      return edit.execute(id, params, signal, onUpdate, ctx).finally(() => forget(params.path, ctx, true));
     },
     renderCall(args, theme, context) {
       if (context.expanded && edit.renderCall) return edit.renderCall(args, theme, context);
@@ -382,7 +371,7 @@ export function installCompactBuiltinTools(pi: ExtensionAPI, { readCache }: Comp
     promptSnippet: "Create new files or complete rewrites; use edit for partial changes",
     promptGuidelines: [],
     execute(id, params, signal, onUpdate, ctx) {
-      return write.execute(id, params, signal, onUpdate, ctx).finally(() => forget(params.path, ctx));
+      return write.execute(id, params, signal, onUpdate, ctx).finally(() => forget(params.path, ctx, false));
     },
     renderCall(args, theme, context) {
       if (context.expanded && write.renderCall) return write.renderCall(args, theme, context);
