@@ -8,6 +8,7 @@ import { registerAskTool } from "../src/ask-tool.ts";
 import { registerCouncil } from "../src/council.ts";
 import type { DelegateController } from "../src/delegate.ts";
 import { ComposerStyle } from "../src/composer.ts";
+import { openNewlineProbe } from "../src/newline-probe.ts";
 import { installCompactBuiltinTools } from "../src/compact-tools.ts";
 import { WELCOME_INTERVAL_MS } from "../src/animations.ts";
 import { promptText, selectPopup } from "../src/dialogs.ts";
@@ -1367,6 +1368,7 @@ export default function piJar(pi: ExtensionAPI): void {
         ctx.ui.notify(applied ? `pi-jar accent: ${selected}` : failure, applied ? "info" : "warning");
         return;
       }
+      if (command === "composer keys") { await openNewlineProbe(ctx); return; }
       if (command === "composer on") {
         const ready = composer.enable(ctx);
         if (ready) applyVisualSettings({ ...visualSettings, composer: true }, ctx);
@@ -1426,7 +1428,7 @@ export default function piJar(pi: ExtensionAPI): void {
       else if (command === "quota on" && quotaCache) { quotaCache.enabled = true; quotaDisabledByUser = false; refreshQuota(ctx); }
       else if (command === "quota off" && quotaCache) { quotaCache.enabled = false; quotaDisabledByUser = true; stopQuotaRefreshTimer(); quotaCache.stop(); }
       else {
-        ctx.ui.notify("Usage: /jar [status|perf|settings|routing on/off|accounts|activity|shells|sessions [search]|icons [unicode|nerd|ascii]|commit [note]|name <title>|history|footer|tasks|ask|composer on/off|accent [preset]|hub|welcome|demo|reset|animations on/off|ui on/off|quota on/off]", "error");
+        ctx.ui.notify("Usage: /jar [status|perf|settings|routing on/off|accounts|activity|shells|sessions [search]|icons [unicode|nerd|ascii]|commit [note]|name <title>|history|footer|tasks|ask|composer on/off/keys|accent [preset]|hub|welcome|demo|reset|animations on/off|ui on/off|quota on/off]", "error");
         return;
       }
       if (!["animations on", "animations off", "ui on", "ui off"].includes(command)) installUi(ctx);
