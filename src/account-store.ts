@@ -2,8 +2,11 @@ import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, re
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
-import type { Provider } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, type Provider, type Model, type Api, type TranscriptContext, type SimpleStreamOptions, type AssistantMessageEventStream, type Usage } from "@earendil-works/pi-ai";
+import { AccountContinuity, ContinuityError } from "./account-continuity.ts";
 import { validAccountName, validProviderId } from "./account-settings.ts";
+
+type AssistantMessageWithDiagnostics = { diagnostics?: Array<{ type?: string; details?: { transformations?: Array<{ action?: unknown; reason?: unknown }> } }> };
 
 export interface AccountDefinition {
   version: 1;
@@ -54,7 +57,12 @@ function missing(error: unknown): boolean { return (error as NodeJS.ErrnoExcepti
 export class AccountStore {
   readonly root: string;
   readonly agentDirectory: string;
-  constructor(directory: string) { this.agentDirectory = directory; this.root = join(directory, "pi-jar-accounts"); }
+  readonly continuity: AccountContinuity;
+  currentSession?: () => { id: string; hasHistory: () => boolean } | undefined;
+  readonly usage = new Map<string, { requests: number; input: number; output: number; cacheRead: number; cacheWrite: number; cost: number; unknownCost: number; drops: number; mismatch: number }>();
+  private continuityRejections = 0;
+  private countedContinuityErrors = new WeakSet<ContinuityError>();
+  constructor(directory: string) { this.agentDirectory = directory; this.root = join(directory, "pi-jar-accounts"); this.continuity = new AccountContinuity(this.root); }
   private directory(name: string): string {
     if (!validAccountName(name)) throw new Error("Account names must be lowercase letters, digits and hyphens (1–32 characters)");
     return join(this.root, name);
@@ -303,13 +311,116 @@ export class AccountStore {
     catch (error) { if (!missing(error)) throw error; }
     return path;
   }
+  /** A synthetic/absent ID may represent a compaction or branch summary containing raw history as text.
+   * Check the known parent identity without changing the provider's own cache/continuation ID.
+   */
+  continuityOptions(provider: string, options: SimpleStreamOptions | undefined, routed: boolean): SimpleStreamOptions | undefined {
+    const parent = this.currentSession?.();
+    if (!parent || parent.id === options?.sessionId) return options;
+    const bound = this.continuity.binding(provider, parent.id);
+    if (!bound) {
+      if (parent.hasHistory() && routed) throw new ContinuityError("Auxiliary request has no verified parent account; start a fresh routed session");
+      return options;
+    }
+    if (bound.provider !== provider) throw new ContinuityError("Auxiliary request cannot move a bound session to another provider");
+    return { ...options, sessionId: parent.id };
+  }
+  private recordUsage(account: string, identity: string, u: Usage | undefined, diagnostic?: AssistantMessageWithDiagnostics["diagnostics"]) {
+    const key = account + ":" + identity;
+    const totals = this.usage.get(key) ?? { requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, unknownCost: 0, drops: 0, mismatch: 0 };
+    totals.requests++;
+    if (u) {
+      totals.input += u.input; totals.output += u.output;
+      totals.cacheRead += u.cacheRead; totals.cacheWrite += u.cacheWrite;
+      if (Number.isFinite(u.cost?.total)) { totals.cost += u.cost.total; if (u.totalTokens > 0 && u.cost.total === 0) totals.unknownCost++; }
+      else totals.unknownCost++;
+    } else totals.unknownCost++;
+    if (Array.isArray(diagnostic)) for (const d of diagnostic) {
+      if (d?.type !== "openai_input_transformations" || !Array.isArray(d.details?.transformations)) continue;
+      const removals = d.details.transformations.filter(t => t?.action === "removed" || t?.action === undefined);
+      totals.drops += removals.length;
+      totals.mismatch += removals.filter(t => t?.reason === "organization_mismatch").length;
+    }
+    this.usage.set(key, totals);
+  }
+  recordContinuityRejection(error?: unknown): void {
+    if (error instanceof ContinuityError) {
+      if (this.countedContinuityErrors.has(error)) return;
+      this.countedContinuityErrors.add(error);
+    }
+    this.continuityRejections++;
+  }
+  usageReport(): string[] {
+    const rows = [...this.usage.entries()].map(([key, u]) => {
+      // Never display the local identity fingerprint or raw provider metadata.
+      const account = key.split(":")[0];
+      const denominator = u.input + u.cacheRead + u.cacheWrite;
+      return account + ": " + u.requests + " requests · input " + u.input + " · output " + u.output + " · cache read " + u.cacheRead + " · cache write " + u.cacheWrite + " · cache-read ratio " + (denominator > 0 ? (100 * u.cacheRead / denominator).toFixed(1) + "%" : "n/a") + " · Pi catalog cost estimate $" + u.cost.toFixed(4) + " · unknown cost requests " + u.unknownCost + " · provider reasoning removal observations " + u.drops + " (organization mismatch " + u.mismatch + ")";
+    });
+    if (rows.length || this.continuityRejections) rows.push("Local continuity refusals: " + this.continuityRejections + ". Provider removals count observations, not unique items; cache reads are reported separately. Older adapters may not emit removal data.");
+    return rows;
+  }
   async models(account: AccountDefinition, provider: Provider): Promise<ModelRuntime> {
     // Pi 1.5's public runtime owns file locking and rotated OAuth-token persistence.
     // Disable catalog IO and models.json: only this account's captured provider is used.
     const authPath = account.source === "native" ? join(this.agentDirectory, "auth.json") : this.credentialPath(account.name);
     const models = await ModelRuntime.create({ authPath, modelsPath: null, refreshOnCreate: false });
+    const generation = this.health(account.name).credentialGeneration;
+    const dispatch = (model: Model<Api>, context: TranscriptContext, options: SimpleStreamOptions | undefined, start: () => AssistantMessageEventStream): AssistantMessageEventStream => {
+      if (this.health(account.name).credentialGeneration !== generation) throw new ContinuityError("Account was replaced before dispatch");
+      let identity: string | undefined;
+      try { identity = this.continuity.authorize(account, generation, model, context, this.continuityOptions(model.provider, options, true)); }
+      catch (error) { if (error instanceof ContinuityError) this.recordContinuityRejection(error); throw error; }
+      const native = start();
+      const result = createAssistantMessageEventStream();
+      void (async () => {
+        try {
+          for await (const event of native) {
+            if (event.type === "done" || event.type === "error") {
+              const message = event.type === "done" ? event.message : event.error;
+              this.continuity.record(message, identity);
+              this.recordUsage(account.name, identity ?? generation ?? "unknown", message.usage, (message as AssistantMessageWithDiagnostics).diagnostics);
+            }
+            result.push(event);
+          }
+        } catch {
+          // Do not release an unrecorded terminal response for later replay.
+          result.push({ type: "error", reason: "error", error: {
+            role: "assistant", content: [], provider: model.provider, api: model.api, model: model.id, timestamp: Date.now(),
+            stopReason: "error", errorMessage: "Failed to record account continuity; start a fresh session",
+            usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0} }
+          } });
+        } finally { result.end(); }
+      })();
+      return result;
+    };
+    const auxIdentity = (m: Model<Api>, o: SimpleStreamOptions | undefined) => {
+      try {
+        if (this.health(account.name).credentialGeneration !== generation) throw new ContinuityError("Account was replaced before dispatch");
+        return this.continuity.authorize(account, generation, m, { messages: [] } as unknown as TranscriptContext, this.continuityOptions(m.provider, o, true));
+      } catch (error) {
+        if (error instanceof ContinuityError) this.recordContinuityRejection(error);
+        throw error;
+      }
+    };
+    const wrapped: Provider = { ...provider,
+      stream: (m, c, o) => dispatch(m, c, o as SimpleStreamOptions, () => provider.stream(m, c, o)),
+      streamSimple: (m, c, o) => dispatch(m, c, o, () => provider.streamSimple(m, c, o)),
+      generateImages: provider.generateImages && (async (m, c, o) => {
+        const id = auxIdentity(m as unknown as Model<Api>, o as unknown as SimpleStreamOptions);
+        const response = await provider.generateImages!(m,c,o);
+        this.recordUsage(account.name, id ?? generation ?? "unknown", response.usage);
+        return response;
+      }),
+      classify: provider.classify && (async (m,c,o) => {
+        const id = auxIdentity(m as unknown as Model<Api>, o as unknown as SimpleStreamOptions);
+        const response = await provider.classify!(m,c,o);
+        this.recordUsage(account.name, id ?? generation ?? "unknown", response.usage);
+        return response;
+      })
+    };
     if (account.auth === "env") {
-      models.registerNativeProvider({ ...provider, auth: { apiKey: {
+      models.registerNativeProvider({ ...wrapped, auth: { apiKey: {
         name: "Account environment key",
         resolve: async () => {
           const key = process.env[account.env!];
@@ -317,7 +428,7 @@ export class AccountStore {
           return { auth: { apiKey: key }, source: account.env };
         }
       } } });
-    } else models.registerNativeProvider({ ...provider, auth: { oauth: provider.auth.oauth } });
+    } else models.registerNativeProvider({ ...wrapped, auth: { oauth: provider.auth.oauth } });
     return models;
   }
   health(name: string): AccountHealth {
