@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { literalToolPaths } from "../src/tool-paths.ts";
 import { installCompactBuiltinTools } from "../src/compact-tools.ts";
 
 type Result = { content: { type: string; text?: string }[]; details?: unknown };
@@ -113,4 +114,20 @@ test("a file over 50 KB read without offset/limit returns 400 lines and says how
   assert.match(offset, /^401 x/);
   assert.ok(offset.split("\n\n")[0]!.split("\n").length > 400, "an explicit offset is not capped");
   assert.equal(await h.read({ path: "small.txt" }), "small");
+});
+
+test("read memory follows the installed Pi path semantics for leading @ and Unicode spaces", async t => {
+  const h = harness();
+  t.after(h.cleanup);
+  writeFileSync(join(h.cwd, "types.txt"), "plain");
+  writeFileSync(join(h.cwd, "@types.txt"), "literal");
+  writeFileSync(join(h.cwd, "a b.txt"), "ordinary space");
+  writeFileSync(join(h.cwd, "a\u3000b.txt"), "Unicode space");
+  await h.read({ path: "types.txt" });
+  const at = await h.read({ path: "@types.txt" });
+  assert.match(at, literalToolPaths ? /^literal$/ : /unchanged/);
+  await h.read({ path: "a b.txt" });
+  const space = await h.read({ path: "a\u3000b.txt" });
+  assert.match(space, literalToolPaths ? /^Unicode space$/ : /unchanged/);
+  assert.match(await h.read({ path: "a\u3000b.txt" }), /unchanged/);
 });

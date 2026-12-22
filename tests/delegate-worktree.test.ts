@@ -5,6 +5,8 @@ import { homedir, tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { join } from "node:path";
 import test from "node:test";
+import { literalToolPaths } from "../src/tool-paths.ts";
+import { worktreeToolViolation } from "../src/subagent-tools.ts";
 import { ChangeTracker } from "../src/changes.ts";
 import {
   applyDelegateWorktree,
@@ -115,12 +117,12 @@ test("workspace path guard rejects lexical and symlink escapes", (t) => {
     assert.equal(workspacePathAllowed(root, root, "dangling"), false);
     assert.equal(workspacePathAllowed(root, root, "dangling/child"), false);
     assert.equal(workspacePathAllowed(root, root, "~/escape.txt"), false);
-    assert.equal(workspacePathAllowed(root, root, "@" + join(outside, "secret.txt")), false);
+    if (!literalToolPaths) assert.equal(workspacePathAllowed(root, root, "@" + join(outside, "secret.txt")), false);
     assert.equal(workspacePathAllowed(root, root, pathToFileURL(join(outside, "secret.txt")).href), false);
     assert.equal(normalizeWorkspacePath(root, "~/file"), join(homedir(), "file"));
-    assert.equal(workspacePathAllowed(root, root, "@~/escape.txt"), false);
+    assert.equal(workspacePathAllowed(root, root, "@~/escape.txt"), literalToolPaths);
     for (const space of ["\u00a0", "\u2000", "\u200a", "\u202f", "\u205f", "\u3000"]) {
-      assert.equal(normalizeWorkspacePath(root, `@a${space}b`), join(root, "a b"));
+      assert.equal(normalizeWorkspacePath(root, `@a${space}b`), join(root, literalToolPaths ? `@a${space}b` : "a b"));
     }
     assert.equal(workspacePathAllowed(root, root, "@inside.txt"), true);
     assert.equal(workspacePathAllowed(root, root, pathToFileURL(join(root, "inside.txt")).href), true);
@@ -302,4 +304,29 @@ test("delegate worktree treats executable-bit drift as a parent conflict", async
     await disposeDelegateWorktree(worktree);
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("worktree guard checks the actual literal and alternate native tool paths", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "pi-jar-path-"));
+  const outside = mkdtempSync(join(tmpdir(), "pi-jar-outside-"));
+  t.after(() => { rmSync(root, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }); });
+  mkdirSync(join(root, "types"));
+  mkdirSync(join(root, "a b"));
+  try {
+    symlinkSync(outside, join(root, "@types"), "dir");
+    symlinkSync(outside, join(root, "a\u3000b"), "dir");
+  } catch (error) {
+    t.skip("symlink creation is unavailable: " + String(error));
+    return;
+  }
+  for (const name of ["read", "edit", "write", "ls", "find", "grep"]) {
+    assert.equal(!!worktreeToolViolation(root, root, name, { path: "@types/secret.txt" }), literalToolPaths, name);
+    assert.equal(!!worktreeToolViolation(root, root, name, { path: "a\u3000b/secret.txt" }), literalToolPaths, name);
+  }
+  assert.equal(!!worktreeToolViolation(root, root, "read", { path: pathToFileURL(join(root, "a\u3000b", "secret.txt")).href }), true);
+  symlinkSync(outside, join(root, "screenshot\u202fAM.png"), "dir");
+  for (const name of ["read", "edit", "grep", "find", "ls"]) assert.ok(worktreeToolViolation(root, root, name, { path: "screenshot AM.png/secret.txt" }), name);
+  // A plain-space fallback must also be checked even if the written path does not exist.
+  symlinkSync(outside, join(root, "fallback space"), "dir");
+  for (const name of ["read", "edit", "grep", "find", "ls"]) assert.ok(worktreeToolViolation(root, root, name, { path: "fallback\u3000space/secret.txt" }), name);
 });
