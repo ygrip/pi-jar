@@ -392,3 +392,43 @@ test("previous session-wide bindings migrate only to their original provider wit
   assert.equal(c.authorize(account, "gen", model, context(), options), identity);
   assert.equal(c.binding(model.provider, options.sessionId)?.account, "a");
 });
+
+test("canonical fingerprints survive Pi message normalization and native OAuth refresh preserves replay identity", t => {
+  const root = mkdtempSync(join(tmpdir(), "jar-continuity-norm-"));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  const c = new AccountContinuity(root);
+  const options = { sessionId: "norm", apiKey: token("A", "1") };
+  const identity = c.authorize(account, "gen", model, context(), options);
+  const original: AssistantMessage = {
+    role: "assistant", provider: model.provider, api: model.api, model: model.id, timestamp: 42, responseId: "resp_1",
+    stopReason: "toolUse",
+    content: [
+      { type: "thinking", thinking: "   " } as never,
+      { type: "thinking", thinking: "", thinkingSignature: "enc-xyz" },
+      { type: "text", text: "hello", textSignature: undefined } as never,
+      { type: "toolCall", id: "call_1", name: "edit", arguments: { b: 2, a: 1, nested: { z: true, y: false } } }
+    ],
+    usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }
+  };
+  c.record(original, identity);
+
+  // Normalized reload: empty unsigned thinking dropped, keys reordered, transient fields added.
+  const normalized: AssistantMessage = {
+    ...original,
+    content: [
+      { type: "thinking", thinking: "", thinkingSignature: "enc-xyz", index: 0 } as never,
+      { type: "text", text: "hello" },
+      { type: "toolCall", id: "call_1", name: "edit", arguments: { a: 1, b: 2, nested: { y: false, z: true } }, partialJson: "{}" } as never
+    ]
+  };
+  const replayed = c.portableContext(model, context(normalized), identity);
+  assert.deepEqual(replayed.messages, [normalized]);
+
+  // Native OAuth token refresh for the same principal/workspace keeps nativeIdentity stable; different workspace changes it.
+  const native1 = c.nativeIdentity(model, { apiKey: token("A", "1") });
+  const native2 = c.nativeIdentity(model, { apiKey: token("A", "2") });
+  const nativeOther = c.nativeIdentity(model, { apiKey: token("B", "1") });
+  assert.ok(native1);
+  assert.equal(native1, native2);
+  assert.notEqual(native1, nativeOther);
+});

@@ -38,6 +38,53 @@ function claims(key: string): Record<string, unknown> | undefined {
     return value && typeof value === "object" ? value : undefined;
   } catch { return undefined; }
 }
+function credentialPrincipal(provider: string, key: string, allowOAuthClaims: boolean): unknown[] {
+  const jwt = allowOAuthClaims && provider === "openai-codex" ? claims(key) : undefined;
+  const auth = jwt?.["https://api.openai.com/auth"] as Record<string, unknown> | undefined;
+  const principal = auth?.chatgpt_user_id ?? auth?.user_id ?? jwt?.sub;
+  const workspace = auth?.chatgpt_account_id;
+  const issuer = jwt?.iss;
+  return typeof principal === "string" && principal && typeof workspace === "string" && workspace && typeof issuer === "string" && issuer
+    ? ["oauth-principal", issuer, principal, workspace] : ["exact-credential", key];
+}
+function canonicalValue(value: unknown): unknown {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(item => item === undefined ? null : canonicalValue(item));
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+    const entry = (value as Record<string, unknown>)[key];
+    if (entry !== undefined) out[key] = canonicalValue(entry);
+  }
+  return out;
+}
+function canonicalContent(content: AssistantMessage["content"]): unknown[] {
+  const blocks: unknown[] = [];
+  for (const raw of content) {
+    if (!raw || typeof raw !== "object") continue;
+    const block = raw as unknown as Record<string, unknown>;
+    if (block.type === "text") {
+      blocks.push(["text", typeof block.text === "string" ? block.text : "", block.textSignature ?? null]);
+    } else if (block.type === "thinking") {
+      const thinking = typeof block.thinking === "string" ? block.thinking : "";
+      const signature = block.thinkingSignature ?? null;
+      const redacted = Boolean(block.redacted);
+      // Pi's transformMessages drops empty unsigned thinking blocks during normalization.
+      if (!redacted && !signature && !thinking.trim()) continue;
+      blocks.push(["thinking", thinking, signature, redacted]);
+    } else if (block.type === "toolCall") {
+      blocks.push([
+        "toolCall",
+        typeof block.id === "string" ? block.id : "",
+        typeof block.name === "string" ? block.name : "",
+        canonicalValue(block.arguments),
+        block.thoughtSignature ?? null
+      ]);
+    } else {
+      blocks.push([String(block.type ?? "unknown"), canonicalValue(block)]);
+    }
+  }
+  return blocks;
+}
 /** All hashes are keyed to this local installation. Never persist key material, account claims or transcripts. */
 export class AccountContinuity {
   private readonly root: string;
@@ -80,18 +127,20 @@ export class AccountContinuity {
   identity(account: AccountDefinition, generation: string | undefined, model: Model<Api>, options?: SimpleStreamOptions) {
     const key = options?.apiKey;
     if (!key || !generation) throw new ContinuityError("Cannot establish dispatched account identity");
-    const jwt = account.provider === "openai-codex" && account.auth === "oauth" ? claims(key) : undefined;
-    const auth = jwt?.["https://api.openai.com/auth"] as Record<string, unknown> | undefined;
-    const principal = auth?.chatgpt_user_id ?? auth?.user_id ?? jwt?.sub;
-    const workspace = auth?.chatgpt_account_id;
-    const issuer = jwt?.iss;
-    const stable = typeof principal === "string" && principal && typeof workspace === "string" && workspace && typeof issuer === "string" && issuer
-      ? ["oauth-principal", issuer, principal, workspace] : ["exact-credential", key];
+    const stable = credentialPrincipal(account.provider, key, account.auth === "oauth");
     return this.hash([account.provider, account.name, generation, account.auth, account.source, account.env, model.baseUrl, stable]);
   }
+  private canonicalMessagePath(m: AssistantMessage) {
+    // Pi may attach duration, diagnostics, usage, or normalize content blocks/keys on reload.
+    return this.path("message-v2", [m.provider, m.api, m.model, m.timestamp ?? null, m.responseId ?? null, canonicalContent(m.content)]);
+  }
   private messagePath(m: AssistantMessage) {
-    // Pi may attach duration, diagnostics or token usage later. Only replay-bearing content and source fields identify it.
+    // Legacy v1 path retained for backward-compatible reads of existing continuity records.
     return this.path("message", [m.provider, m.api, m.model, m.timestamp, m.responseId, m.content]);
+  }
+  private lookupMessage(m: AssistantMessage): string | undefined {
+    if (!this.exists()) return undefined;
+    return read(this.canonicalMessagePath(m)) ?? read(this.messagePath(m));
   }
   private messages(context: TranscriptContext) {
     return context.messages.filter((m): m is AssistantMessage => m.role === "assistant" && m.content.length > 0);
@@ -100,7 +149,7 @@ export class AccountContinuity {
     const session = options?.sessionId;
     const history = this.messages(context);
     const requireIdentity = Boolean(session) || /openai.*responses/.test(model.api) ||
-      (this.exists() && history.some(m => read(this.messagePath(m)) !== undefined));
+      (this.exists() && history.some(m => this.lookupMessage(m) !== undefined));
     if (!options?.apiKey && !requireIdentity) return undefined;
     const identity = this.identity(account, generation, model, options);
     if (session) {
@@ -130,7 +179,7 @@ export class AccountContinuity {
         toolIds.clear();
         if (m.stopReason === "error" || m.stopReason === "aborted") { dirty = true; continue; }
         const trusted = identity !== undefined && m.provider === model.provider && m.api === model.api &&
-          m.model === model.id && m.content.length > 0 && this.exists() && read(this.messagePath(m)) === identity;
+          m.model === model.id && m.content.length > 0 && this.lookupMessage(m) === identity;
         if (trusted) {
           for (const block of m.content) if (block.type === "toolCall") toolIds.set(block.id, block.id);
           messages.push(m);
@@ -180,17 +229,18 @@ export class AccountContinuity {
     return { ...options, sessionId: "jar-" + this.hash(["wire-v2", options.sessionId, identity ?? randomUUID(), model?.provider, model?.api, model?.id]).slice(0, 48) };
   }
   nativeIdentity(model: Model<Api>, options?: SimpleStreamOptions): string | undefined {
-    return options?.apiKey ? this.hash(["native", model.provider, model.baseUrl, options.apiKey]) : undefined;
+    if (!options?.apiKey) return undefined;
+    return this.hash(["native", model.provider, model.baseUrl, credentialPrincipal(model.provider, options.apiKey, true)]);
   }
   hasRoutedHistory(model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions): boolean {
     if (!this.exists()) return false;
     const session = options?.sessionId;
     return Boolean(session && (this.binding(model.provider, session) || this.legacyBinding(session) || read(this.path("routed-session", session)) !== undefined)) ||
-      this.messages(context).some(m => read(this.messagePath(m)) !== undefined);
+      this.messages(context).some(m => this.lookupMessage(m) !== undefined);
   }
   record(message: AssistantMessage, identity?: string) {
     if (identity && message.content.length) {
-      if (create(this.messagePath(message), identity) !== identity)
+      if (create(this.canonicalMessagePath(message), identity) !== identity)
         throw new ContinuityError("Assistant message identity collision");
     }
   }
