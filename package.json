@@ -3,7 +3,7 @@
   "version": "0.5.5",
   "description": "A warm, role-aware Pi terminal workspace with switchable profiles, animated UI, plan and goal workflows, tasks, change review, model roles, background shells and subagents.",
   "type": "module",
-  "license": "MIT",
+  "license": "MPL-2.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/ygrip/pi-jar.git"
@@ -28,7 +28,7 @@
     "themes",
     "docs/*.md",
     "README.md",
-    "LICENSE"
+    "LICENSE", "LICENSING.md", "LICENSE-MIT", "TRADEMARKS.md"
   ],
   "pi": {
     "extensions": [
