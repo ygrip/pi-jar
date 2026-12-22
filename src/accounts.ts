@@ -1,5 +1,5 @@
 import type { AuthInteraction, Provider } from "@earendil-works/pi-ai";
-import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { AccountStore, type AccountDefinition } from "./account-store.ts";
 import { AccountRouter } from "./account-router.ts";
 import { activeQuota, QUOTA_PREFIX, QUOTA_TTL_MS } from "./quota.ts";
@@ -83,6 +83,11 @@ export class Accounts {
     return [...new Set(withheld)];
   }
   sync(ctx: ExtensionContext): void {
+    this.store.currentSession = () => {
+      const id = ctx.sessionManager?.getSessionId?.();
+      if (!id) return undefined;
+      return { id, hasHistory: () => ctx.sessionManager.getEntries().some(entry => entry.type === "message" && entry.message.role === "assistant") };
+    };
     this.clearQuotaStatuses(ctx);
     this.router.onQuotaChange = () => this.onQuotaChange?.();
     this.router.onRoute = (name, provider, health) => {
@@ -116,19 +121,24 @@ export class Accounts {
     this.router.configurationError = undefined;
     const providers = new Set(definitions.map(account => account.provider));
     for (const [id, original] of this.originals) {
-      if (providers.has(id)) continue;
+      if (providers.has(id) || this.store.continuity.exists()) continue;
       this.pi.registerProvider(original);
       this.originals.delete(id);
     }
-    this.installProviders(ctx, providers);
+    this.installProviders(ctx, this.store.continuity.exists() ? new Set([...providers, ...ctx.modelRegistry.getAll().map(model => model.provider)]) : providers);
   }
   private restoreNativeProviders(ctx: ExtensionContext): void {
     if (ctx.hasUI && this.originals.size && typeof ctx.ui.setStatus === "function") {
       ctx.ui.setStatus("pi-jar.account", undefined);
       for (const id of this.originals.keys()) ctx.ui.setStatus(QUOTA_PREFIX + id, undefined);
     }
-    for (const provider of this.originals.values()) this.pi.registerProvider(provider);
-    this.originals.clear();
+    if (this.store.continuity.exists()) {
+      // Native provider auth remains active while the wrapper refuses known routed history.
+      this.installProviders(ctx, new Set(ctx.modelRegistry.getAll().map(model => model.provider)));
+    } else {
+      for (const provider of this.originals.values()) this.pi.registerProvider(provider);
+      this.originals.clear();
+    }
     this.router.configurationError = undefined;
   }
   /**
@@ -162,7 +172,10 @@ export class Accounts {
       const provider = ctx.modelRegistry.getProvider(id);
       if (!provider) continue;
       this.originals.set(id, provider);
-      this.pi.registerProvider(this.router.wrap(provider));
+      this.pi.registerProvider(this.router.wrap(provider, () => {
+        if (this.router.configurationError) return true;
+        try { return this.store.list().some(account => account.provider === id); } catch { return true; }
+      }));
     }
   }
   async ready(ctx: ExtensionContext): Promise<void> {
@@ -405,6 +418,25 @@ export class Accounts {
       ctx.ui.notify(`Account routing: ${state}\n${rows.join("\n") || "No accounts configured"}`, "info");
       return;
     }
+    if (action === "usage" && !providerId) {
+      const rows = this.store.usageReport();
+      ctx.ui.notify(rows.length ? rows.join("\n") : "No routed usage observed in this process", "info");
+      return;
+    }
+    if (action === "handoff" && providerId && name && !env && !extra.length) {
+      const policy = this.requireTrustedPolicy();
+      const selected = this.store.list().find(a => a.provider === providerId && a.name === name);
+      if (!selected || !this.store.hasCredentials(selected) || (policy.accounts.length && !policy.accounts.includes(name)))
+        throw new Error("Handoff account is unavailable or excluded by the current profile");
+      if (!ctx.isIdle() || !ctx.hasUI || !("newSession" in ctx) || typeof ctx.newSession !== "function")
+        throw new Error("Account handoff requires an idle interactive command session");
+      if (!await ctx.ui.confirm("Start a fresh account session?", "This will create a blank session and pin " + providerId + " to " + name + ". No prior messages, tool results, or reasoning will be transferred. The original session stays saved."))
+        return;
+      const commandContext = ctx as ExtensionCommandContext;
+      const result = await commandContext.newSession({ withSession: fresh => { this.pin(providerId, name, fresh); return Promise.resolve(); } });
+      if (result.cancelled) return;
+      return;
+    }
     if (action === "logout" && providerId && !name) {
       await this.logout(providerId, ctx);
       return;
@@ -454,7 +486,7 @@ export class Accounts {
     }
     if (!["add", "login", "login-device"].includes(action) || !providerId || !name || extra.length
       || (action === "add" && (!env || !/^[A-Z_][A-Z0-9_]{0,127}$/.test(env))) || (action !== "add" && env)) {
-      throw new Error("Usage: /jar accounts [manage|list|logout NAME|remove NAME|recover NAME|mode off/sticky/round-robin/quota-first|use all/name1,name2|pin PROVIDER NAME|auto PROVIDER|add PROVIDER NAME ENV_VAR|login PROVIDER NAME|login-device PROVIDER NAME|refresh-models [PROVIDER]]");
+      throw new Error("Usage: /jar accounts [manage|list|usage|handoff PROVIDER NAME|logout NAME|remove NAME|recover NAME|mode off/sticky/round-robin/quota-first|use all/name1,name2|pin PROVIDER NAME|auto PROVIDER|add PROVIDER NAME ENV_VAR|login PROVIDER NAME|login-device PROVIDER NAME|refresh-models [PROVIDER]]");
     }
     if (!ctx.isIdle()) throw new Error("Wait for active model work before adding an account");
     const provider = this.originals.get(providerId) ?? ctx.modelRegistry.getProvider(providerId);

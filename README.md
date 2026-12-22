@@ -23,7 +23,7 @@ A warm, role-aware TUI and workflow extension for [Pi](https://github.com/earend
 | **Plan mode** | Read-only exploration; the agent must write a structured plan file and submit it. You review it in a split view (headings on the left, section on the right) and approve, compact-and-approve, refine or stop. |
 | **Goal mode** | Set an outcome; the agent must break it into tracked tasks and keeps working until they are done, then an **auditor** pass verifies the goal before it can be marked complete. |
 | **Roles** | Named model roles (`default`, `smol`, `slow`, `plan`, `implement`, `advisor`, `moderator`, `scout`, `worker`, `reviewer`, `task`, `commit`, plus your own) with aliases, effort, per-role fallback models and project overrides. |
-| **Accounts** | Opt-in same-provider account routing: sticky, round-robin or quota-first, profile allowlists, native OAuth refresh, shared quota/cooldown metadata, and bounded pre-output 429 failover. Roles and model IDs stay unchanged. [Setup and limits](docs/MULTI_ACCOUNT.md). |
+| **Accounts** | Opt-in same-provider account routing: sticky, round-robin or quota-first, profile allowlists, native OAuth refresh, shared quota/cooldown metadata, persistent session identity, and explicit fresh-session handoff instead of unsafe cross-account retry. Roles and model IDs stay unchanged. [Setup and limits](docs/MULTI_ACCOUNT.md). |
 | **Advisor** | A second-opinion model: the agent calls `jar_advisor` when you ask or after two failed attempts, `/advisor [focus]` asks on demand, and opt-in automatic gates consult it when the agent repeats the same tool call or keeps failing. |
 | **Usage & context** | The footer shows session cost; `/usage` includes advisor and commit calls, with per-model tokens and plan-limit bars with reset times. `/context` draws a grid of what fills the context window, with a per-file, per-skill and per-tool breakdown; `/cache-breaks` names the tool, system section or message whose change forced a costly prompt-cache rewrite. |
 | **Commit** | `/jar commit [note]` drafts a message for the staged changes with the `commit` role, lets you edit it, then commits (never pushes). |
@@ -121,7 +121,7 @@ For API-key accounts, set key variables in Pi's environment, then add references
 /jar accounts add openai personal PERSONAL_OPENAI_API_KEY
 ```
 
-Routing defaults to off. Use **Accounts → Account routing policy** to enable sticky, round-robin, or quota-first routing. Setup details and credential-safety guidance: [Multi-account routing](docs/MULTI_ACCOUNT.md).
+Routing defaults to off. Use **Accounts → Account routing policy** to enable sticky, round-robin, or quota-first initial selection. A routed session stays bound to its original authenticated account; use `/jar accounts handoff PROVIDER NAME` to confirm a blank new session without carrying old history. `/jar accounts usage` shows observed per-account usage and continuity diagnostics. Setup details and credential-safety guidance: [Multi-account routing](docs/MULTI_ACCOUNT.md).
 
 ## Local file links
 
