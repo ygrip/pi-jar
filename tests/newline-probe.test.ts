@@ -61,3 +61,25 @@ test("focused diagnostic captures only action labels and Escape closes it", asyn
   await openNewlineProbe(ctx as never);
   assert.equal(closed, true);
 });
+
+test("newline diagnostic refuses non-TUI sessions and closes cleanly on Ctrl+C", async t => {
+  const notices: Array<{ message: string; level: string }> = [];
+  await openNewlineProbe({ hasUI: false, mode: "print", ui: { notify: (message: string, level: string) => notices.push({ message, level }) } } as never);
+  assert.deepEqual(notices, [{ message: "Keyboard diagnostics require the interactive TUI", level: "warning" }]);
+
+  let closed = false;
+  const ctx = { hasUI: true, mode: "tui", ui: {
+    custom(factory: Function) {
+      const tui = { terminal: { rows: 24 }, requestRender() {} };
+      const theme = { fg: (_: string, text: string) => text };
+      const keys = new KeybindingsManager(TUI_KEYBINDINGS);
+      const oldKeys = getKeybindings(); setKeybindings(keys); t.after(() => setKeybindings(oldKeys));
+      return new Promise<void>(resolve => {
+        const view = factory(tui, theme, keys, () => { closed = true; resolve(); });
+        view.handleInput("\x03");
+      });
+    }
+  }};
+  await openNewlineProbe(ctx as never);
+  assert.equal(closed, true);
+});
