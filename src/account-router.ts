@@ -614,8 +614,7 @@ export class AccountRouter {
         try {
           const guarded = this.store.continuityOptions(provider.id, options as unknown as SimpleStreamOptions, active());
           const bound = this.store.continuity.binding(provider.id, guarded?.sessionId);
-          if (!active()) { if (bound) throw new ContinuityError("Bound session cannot switch to native auth"); return provider.generateImages!(model, context, options); }
-          if (bound && bound.provider !== provider.id) throw new ContinuityError("Bound session cannot change provider");
+          if (!active()) return provider.generateImages!(model, context, options);
           const state = await this.select(provider, model, new Set(), this.settings(), options?.signal, bound?.account);
           try { return await (await state.models).generateImages(model, context, {
             ...this.cleanOptions(options), onResponse: this.observeResponse(state, options?.onResponse)
@@ -636,8 +635,7 @@ export class AccountRouter {
         try {
           const guarded = this.store.continuityOptions(provider.id, options as unknown as SimpleStreamOptions, active());
           const bound = this.store.continuity.binding(provider.id, guarded?.sessionId);
-          if (!active()) { if (bound) throw new ContinuityError("Bound session cannot switch to native auth"); return provider.classify!(model, context, options); }
-          if (bound && bound.provider !== provider.id) throw new ContinuityError("Bound session cannot change provider");
+          if (!active()) return provider.classify!(model, context, options);
           const state = await this.select(provider, model, new Set(), this.settings(), options?.signal, bound?.account);
           try { return await (await state.models).classify(model, context, {
             ...this.cleanOptions(options), onResponse: this.observeResponse(state, options?.onResponse)
@@ -675,8 +673,29 @@ export class AccountRouter {
   private nativeStream(provider: Provider, model: Model<Api>, context: TranscriptContext, options: StreamOptions | undefined, simple: boolean): AssistantMessageEventStream {
     try {
       const guarded = this.store.continuityOptions(provider.id, options as SimpleStreamOptions, false);
-      this.store.continuity.rejectNative(model, context, guarded);
-      return simple ? provider.streamSimple(model, context, options as SimpleStreamOptions) : provider.stream(model, context, options as ApiStreamOptions<Api>);
+      const continuity = this.store.continuity;
+      const routed = continuity.hasRoutedHistory(model, context, guarded);
+      // Ordinary native-only sessions retain Pi's exact behavior. Once routed history is
+      // encountered, isolate its portable transcript from opaque state and native transport cache.
+      const identity = routed ? continuity.nativeIdentity(model, options as SimpleStreamOptions) : undefined;
+      const safe = routed ? continuity.portableContext(model, context, identity) : context;
+      const wire = routed ? continuity.wireOptions(options as SimpleStreamOptions, identity, model) : options;
+      const stream = simple ? provider.streamSimple(model, safe, wire as SimpleStreamOptions) : provider.stream(model, safe, wire as ApiStreamOptions<Api>);
+      if (!identity) return stream;
+      const output = createAssistantMessageEventStream();
+      void (async () => {
+        try {
+          for await (const event of stream) {
+            if (event.type === "done" || event.type === "error")
+              continuity.record(event.type === "done" ? event.message : event.error, identity);
+            output.push(event);
+          }
+        } catch {
+          const message = failureMessage(model, new ContinuityError("Failed to record native account continuity"), options?.signal);
+          output.push({ type: "error", reason: message.stopReason as "error" | "aborted", error: message });
+        } finally { output.end(); }
+      })();
+      return output;
     } catch (error) {
       if (error instanceof ContinuityError) this.store.recordContinuityRejection?.(error);
       const output = createAssistantMessageEventStream();
@@ -699,7 +718,6 @@ export class AccountRouter {
           options.signal?.throwIfAborted();
           if ("deferred" in options && options.deferred) throw new RoutingError("Deferred requests require account routing off");
           const bound = this.store.continuity.binding(provider.id, guarded?.sessionId);
-          if (bound && bound.provider !== provider.id) throw new ContinuityError("Session is bound to another provider; use an explicit fresh handoff");
           if (bound && tried.size) throw new RoutingError("Bound account is rate limited; wait for reset or start a fresh session");
           const state = await this.select(provider, model, tried, settings, options.signal, bound?.account);
           tried.add(state.definition.name);

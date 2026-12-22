@@ -625,7 +625,7 @@ test("routing does not await delayed quota endpoints and validates only the pref
       }
     }),
     continuityOptions: (_provider: string, options: SimpleStreamOptions | undefined) => options,
-    continuity: { binding: () => undefined, rejectNative: () => {} },
+    continuity: { binding: () => undefined, hasRoutedHistory: () => false },
   } as unknown as AccountStore;
   const native: Provider = {
     id: providerId, name: "Codex", auth: { oauth: {} as Provider["auth"]["oauth"] },
@@ -827,7 +827,7 @@ test("a hung catalog check is skipped after its time limit instead of blocking l
       }
     }),
     continuityOptions: (_provider: string, options: SimpleStreamOptions | undefined) => options,
-    continuity: { binding: () => undefined, rejectNative: () => {} },
+    continuity: { binding: () => undefined, hasRoutedHistory: () => false },
   } as unknown as AccountStore;
   const native: Provider = {
     id: providerId, name: "Codex", auth: { oauth: {} as Provider["auth"]["oauth"] },
@@ -933,7 +933,7 @@ test("quota probes for a large pool run at most four at a time per provider and 
       }
     }),
     continuityOptions: (_provider: string, options: SimpleStreamOptions | undefined) => options,
-    continuity: { binding: () => undefined, rejectNative: () => {} },
+    continuity: { binding: () => undefined, hasRoutedHistory: () => false },
   } as unknown as AccountStore;
   const native: Provider = { id: providerId, name: "Codex", auth: { oauth: {} as Provider["auth"]["oauth"] }, getModels: () => [routedModel],
     stream: () => { throw new Error("unused"); }, streamSimple: () => { throw new Error("unused"); } };
@@ -1175,7 +1175,7 @@ function catalogRouter(accounts: CatalogAccount[], settings: AccountRoutingSetti
       });
     },
     continuityOptions: (_provider: string, options: SimpleStreamOptions | undefined) => options,
-    continuity: { binding: () => undefined, rejectNative: () => {} },
+    continuity: { binding: () => undefined, hasRoutedHistory: () => false },
   } as unknown as AccountStore;
   const native: Provider = {
     id: CODEX, name: "Codex", auth: { oauth: {} as Provider["auth"]["oauth"] },
@@ -1436,7 +1436,7 @@ function quotaRouter(now: () => number, fetched: string[]) {
       }
     }),
     continuityOptions: (_provider: string, options: SimpleStreamOptions | undefined) => options,
-    continuity: { binding: () => undefined, rejectNative: () => {} },
+    continuity: { binding: () => undefined, hasRoutedHistory: () => false },
   } as unknown as AccountStore;
   const native: Provider = {
     id: CODEX, name: "Codex", auth: { oauth: {} as Provider["auth"]["oauth"] }, getModels: () => [newModel],
@@ -1483,7 +1483,7 @@ function quotaReportRouter(definitions: { name: string; auth: "oauth" | "env"; c
     ensureCredentialGeneration: () => {},
     models: () => Promise.resolve({ getAuth: async () => ({ auth: { apiKey: "unused" }, source: "oauth" }) }),
     continuityOptions: (_provider: string, options: SimpleStreamOptions | undefined) => options,
-    continuity: { binding: () => undefined, rejectNative: () => {} },
+    continuity: { binding: () => undefined, hasRoutedHistory: () => false },
   } as unknown as AccountStore;
   const native: Provider = {
     id: CODEX, name: "Codex", auth: { oauth: {} as Provider["auth"]["oauth"] }, getModels: () => [newModel],
@@ -1574,7 +1574,7 @@ test("invalidated native account runtime drains in-flight dispatch before option
   assert.deepEqual(disposed,["a"]);
 });
 
-test("pin feedback explains immutable whole-session binding and fresh handoff", t => {
+test("pin feedback explains provider-scoped affinity and fresh account handoff", t => {
   const f = fixture(t);
   let settings: AccountRoutingSettings = {mode:"sticky",accounts:[]};
   const accounts = new Accounts({} as never,()=>settings, value=>{settings=value;},f.directory);
@@ -1583,7 +1583,7 @@ test("pin feedback explains immutable whole-session binding and fresh handoff", 
   accounts.store.currentSession=()=>({id:"session",hasHistory:()=>true});
   const notices:string[]=[];
   accounts.pin("openai","b",{ui:{notify:(msg:string)=>notices.push(msg)}} as never);
-  assert.match(notices.join("\n"), /Current session stays bound to openai\/a/);
+  assert.match(notices.join("\n"), /Current session keeps openai\/a affinity/);
   assert.match(notices.join("\n"), /handoff/);
   assert.equal(accounts.store.continuity.binding("openai","session")?.account,"a");
 });

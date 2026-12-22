@@ -311,18 +311,16 @@ export class AccountStore {
     catch (error) { if (!missing(error)) throw error; }
     return path;
   }
-  /** A synthetic/absent ID may represent a compaction or branch summary containing raw history as text.
-   * Check the known parent identity without changing the provider's own cache/continuation ID.
+  /** A synthetic/absent ID can be a compaction or role request. Inherit the parent
+   * affinity only for the requested provider, never across unrelated provider pools.
    */
-  continuityOptions(provider: string, options: SimpleStreamOptions | undefined, routed: boolean): SimpleStreamOptions | undefined {
+  continuityOptions(provider: string, options: SimpleStreamOptions | undefined, _routed: boolean): SimpleStreamOptions | undefined {
     const parent = this.currentSession?.();
     if (!parent || parent.id === options?.sessionId) return options;
     const bound = this.continuity.binding(provider, parent.id);
-    if (!bound) {
-      if (parent.hasHistory() && routed) throw new ContinuityError("Auxiliary request has no verified parent account; start a fresh routed session");
-      return options;
-    }
-    if (bound.provider !== provider) throw new ContinuityError("Auxiliary request cannot move a bound session to another provider");
+    // Auxiliary models may deliberately use another provider. Only inherit affinity when
+    // that provider already has a parent binding; otherwise keep the auxiliary request's ID.
+    if (!bound) return options;
     return { ...options, sessionId: parent.id };
   }
   private recordUsage(account: string, identity: string, u: Usage | undefined, diagnostic?: AssistantMessageWithDiagnostics["diagnostics"]) {
@@ -366,12 +364,12 @@ export class AccountStore {
     const authPath = account.source === "native" ? join(this.agentDirectory, "auth.json") : this.credentialPath(account.name);
     const models = await ModelRuntime.create({ authPath, modelsPath: null, refreshOnCreate: false });
     const generation = this.health(account.name).credentialGeneration;
-    const dispatch = (model: Model<Api>, context: TranscriptContext, options: SimpleStreamOptions | undefined, start: () => AssistantMessageEventStream): AssistantMessageEventStream => {
+    const dispatch = (model: Model<Api>, context: TranscriptContext, options: SimpleStreamOptions | undefined, start: (context: TranscriptContext, options: SimpleStreamOptions | undefined) => AssistantMessageEventStream): AssistantMessageEventStream => {
       if (this.health(account.name).credentialGeneration !== generation) throw new ContinuityError("Account was replaced before dispatch");
       let identity: string | undefined;
       try { identity = this.continuity.authorize(account, generation, model, context, this.continuityOptions(model.provider, options, true)); }
       catch (error) { if (error instanceof ContinuityError) this.recordContinuityRejection(error); throw error; }
-      const native = start();
+      const native = start(this.continuity.portableContext(model, context, identity), this.continuity.wireOptions(options, identity, model));
       const result = createAssistantMessageEventStream();
       void (async () => {
         try {
@@ -387,7 +385,7 @@ export class AccountStore {
           // Do not release an unrecorded terminal response for later replay.
           result.push({ type: "error", reason: "error", error: {
             role: "assistant", content: [], provider: model.provider, api: model.api, model: model.id, timestamp: Date.now(),
-            stopReason: "error", errorMessage: "Failed to record account continuity; start a fresh session",
+            stopReason: "error", errorMessage: "Failed to record account continuity; check account storage and retry",
             usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0} }
           } });
         } finally { result.end(); }
@@ -404,8 +402,8 @@ export class AccountStore {
       }
     };
     const wrapped: Provider = { ...provider,
-      stream: (m, c, o) => dispatch(m, c, o as SimpleStreamOptions, () => provider.stream(m, c, o)),
-      streamSimple: (m, c, o) => dispatch(m, c, o, () => provider.streamSimple(m, c, o)),
+      stream: (m, c, o) => dispatch(m, c, o as SimpleStreamOptions, (safe, wire) => provider.stream(m, safe, wire as typeof o)),
+      streamSimple: (m, c, o) => dispatch(m, c, o, (safe, wire) => provider.streamSimple(m, safe, wire)),
       generateImages: provider.generateImages && (async (m, c, o) => {
         const id = auxIdentity(m as unknown as Model<Api>, o as unknown as SimpleStreamOptions);
         const response = await provider.generateImages!(m,c,o);
