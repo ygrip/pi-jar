@@ -1,8 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, readFileSync, readdirSync } from "node:fs";
+import { mkdtempSync, rmSync, readFileSync, readdirSync, writeFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { createHmac } from "node:crypto";
 import { AccountContinuity } from "../src/account-continuity.ts";
 import type { AccountDefinition } from "../src/account-store.ts";
 import type { Model, Api, AssistantMessage, TranscriptContext } from "@earendil-works/pi-ai";
@@ -14,7 +15,7 @@ const context = (...messages: AssistantMessage[]) => ({ messages }) as Transcrip
 function token(workspace: string, nonce: string) {
   return "header." + Buffer.from(JSON.stringify({iss:"test-issuer", sub:"same", "https://api.openai.com/auth":{chatgpt_account_id:workspace,chatgpt_user_id:"user"}, nonce})).toString("base64url") + ".signature";
 }
-test("session binding persists, credential refresh preserves matched principal, replaced credential and workspace fail closed", t => {
+test("session affinity persists and only verified identity replays provider state", t => {
   const root = mkdtempSync(join(tmpdir(), "jar-continuity-"));
   t.after(() => rmSync(root, {force:true,recursive:true}));
   const first = new AccountContinuity(root);
@@ -24,31 +25,34 @@ test("session binding persists, credential refresh preserves matched principal, 
   const next = new AccountContinuity(root);
   assert.equal(next.binding(model.provider,"one")?.account,"a");
   assert.equal(next.authorize(account,"gen",model,context(msg),{...options, apiKey:token("A","2")}), identity);
-  assert.throws(() => next.authorize(account,"gen",model,context(msg),{...options,apiKey:token("B","1")}), /continuity/);
-  assert.throws(() => next.authorize({...account,name:"b"},"gen",model,context(msg),{...options}), /continuity/);
-  assert.throws(() => next.authorize(account,"replacement",model,context(),options), /bound/);
-  assert.throws(() => next.rejectNative(model,context(msg),options), /routed account/);
-  assert.throws(() => next.authorize(account,"gen",model,context({...msg,timestamp:2}),options), /prior assistant/);
-  assert.throws(() => next.authorize({...account,name:"b"},"gen",model,context(msg),{apiKey:token("B","1")}), /continuity/);
+  const foreign = next.authorize(account,"gen",model,context(msg),{...options,apiKey:token("B","1")});
+  assert.equal(next.portableContext(model,context(msg),foreign).messages.length,0);
+  assert.throws(() => next.authorize({...account,name:"b"},"gen",model,context(msg),{...options}), /different account/);
+  assert.notEqual(next.authorize(account,"replacement",model,context(),options),identity);
+  assert.equal(next.hasRoutedHistory(model,context(msg),options),true);
+  assert.equal(next.portableContext(model,context(msg),next.nativeIdentity(model,options)).messages.length,0);
+  assert.equal(next.portableContext(model,context({...msg,timestamp:2}),identity).messages.length,0);
+  const other = next.authorize({...account,name:"b"},"gen",model,context(msg),{apiKey:token("B","1")});
+  assert.equal(next.portableContext(model,context(msg),other).messages.length,0);
   assert.equal(next.authorize(account,"gen",model,context(msg),{apiKey:token("A","2")}),identity);
   assert.equal(msg.content[0]?.type,"thinking");
   const files = readdirSync(join(root,".continuity-v1")).map(name=>readFileSync(join(root,".continuity-v1",name),"utf8")).join("\n");
   assert.ok(!files.includes("opaque") && !files.includes(options.apiKey) && !files.includes("test-issuer"));
 });
-test("opaque and environment key changes are incompatible; separate session may choose new account", t => {
+test("opaque and environment key changes get distinct replay identity; separate session may choose new account", t => {
   const root = mkdtempSync(join(tmpdir(),"jar-continuity-"));
   t.after(() => rmSync(root,{recursive:true,force:true}));
   const c = new AccountContinuity(root);
   const opaque = {...account,auth:"env" as const,env:"KEY"};
   c.authorize(opaque,"gen",model,context(),{sessionId:"a",apiKey:"secret-a"});
-  assert.throws(()=>c.authorize(opaque,"gen",model,context(),{sessionId:"a",apiKey:"secret-b"}),/bound/);
+  assert.notEqual(c.authorize(opaque,"gen",model,context(),{sessionId:"a",apiKey:"secret-b"}),c.authorize(opaque,"gen",model,context(),{sessionId:"a",apiKey:"secret-a"}));
   assert.doesNotThrow(()=>c.authorize({...opaque,name:"b"},"gen",model,context(),{sessionId:"b",apiKey:"secret-b"}));
 });
 
 import { AccountStore } from "../src/account-store.ts";
 import { AccountRouter } from "../src/account-router.ts";
 import { createAssistantMessageEventStream, normalizeContext, type Provider, type SimpleStreamOptions } from "@earendil-works/pi-ai";
-test("native runtime dispatch binds the session and never forwards history to a second key", async t => {
+test("native runtime dispatch preserves session affinity and strips foreign replay state", async t => {
   const root = mkdtempSync(join(tmpdir(),"jar-account-dispatch-"));
   t.after(() => { rmSync(root,{recursive:true,force:true}); delete process.env.JAR_IDENTITY_TEST_A; delete process.env.JAR_IDENTITY_TEST_B; });
   process.env.JAR_IDENTITY_TEST_A = "first";
@@ -104,17 +108,20 @@ test("native runtime dispatch binds the session and never forwards history to a 
   assert.equal((await router.wrap(provider).streamSimple(m,ctx([first,second]),{sessionId:"one"}).result()).stopReason,"error");
   assert.deepEqual(dispatched.map(d=>d.key),["first","first","first","first"]);
   blocked=false;
-  assert.equal((await router.wrap(provider).streamSimple(m,ctx([first]),{sessionId:"other"}).result()).stopReason,"error");
-  assert.equal(dispatched.length,4);
+  assert.equal((await router.wrap(provider).streamSimple(m,ctx([first]),{sessionId:"other"}).result()).stopReason,"stop");
+  assert.equal(dispatched.length,5);
+  assert.equal(dispatched.at(-1)?.key,"second");
+  assert.equal((dispatched.at(-1)?.history as {role:string}[]).some(m=>m.role==="assistant"),false);
   assert.equal((await router.wrap(provider).streamSimple(m,ctx(),{sessionId:"new"}).result()).stopReason,"stop");
   assert.equal(dispatched.at(-1)?.key,"second");
   const off = new AccountRouter(store,()=>({mode:"off",accounts:[]}));
-  assert.equal((await off.wrap(provider).streamSimple(m,ctx([first]),{sessionId:"one"}).result()).stopReason,"error");
-  assert.equal(dispatched.length,5);
+  assert.equal((await off.wrap(provider).streamSimple(m,ctx([first]),{sessionId:"one"}).result()).stopReason,"stop");
+  assert.equal(dispatched.length,7);
+  assert.equal((dispatched.at(-1)?.history as {role:string}[]).some(m=>m.role==="assistant"),false);
   const report = store.usageReport().join("\n");
   assert.match(report,/cache read/);
   assert.match(report,/organization mismatch 3/); // repeated observation, not unique item count
-  assert.match(report,/Local continuity refusals: 2/); // cross-session history refusal + off-mode native refusal
+  assert.match(report,/Local continuity refusals: 0/);
   assert.doesNotMatch(report,/same-opaque-item|first|second/);
 });
 
@@ -124,16 +131,16 @@ test("missing JWT claims, native source changes, and endpoint changes fall back 
   const c = new AccountContinuity(root);
   const partialJwt = (nonce: string) =>
     "header." + Buffer.from(JSON.stringify({ sub: "same", nonce })).toString("base64url") + ".sig";
-  // Missing iss and chatgpt_account_id -> falls back to exact-credential bytes, so token change fails closed.
+  // Missing principal claims -> exact credential identity; token change requires portable replay.
   const id = c.authorize(account, "gen", model, context(), { sessionId: "partial", apiKey: partialJwt("1") });
   assert.equal(c.authorize(account, "gen", model, context(), { sessionId: "partial", apiKey: partialJwt("1") }), id);
-  assert.throws(() => c.authorize(account, "gen", model, context(), { sessionId: "partial", apiKey: partialJwt("2") }), /bound/);
+  assert.notEqual(c.authorize(account, "gen", model, context(), { sessionId: "partial", apiKey: partialJwt("2") }),id);
   // Source and baseUrl are part of identity.
   const nativeAcc = { ...account, source: "native" as const };
   const tok = token("A", "1");
   c.authorize(nativeAcc, "gen", model, context(), { sessionId: "native-s", apiKey: tok });
-  assert.throws(() => c.authorize(account, "gen", model, context(), { sessionId: "native-s", apiKey: tok }), /bound/);
-  assert.throws(() => c.authorize(nativeAcc, "gen", { ...model, baseUrl: "https://other.invalid" } as Model<Api>, context(), { sessionId: "native-s", apiKey: tok }), /bound/);
+  assert.notEqual(c.authorize(account, "gen", model, context(), { sessionId: "native-s", apiKey: tok }),c.authorize(nativeAcc, "gen", model, context(), { sessionId: "native-s", apiKey: tok }));
+  assert.notEqual(c.authorize(nativeAcc, "gen", { ...model, baseUrl: "https://other.invalid" } as Model<Api>, context(), { sessionId: "native-s", apiKey: tok }),c.authorize(nativeAcc, "gen", model, context(), { sessionId: "native-s", apiKey: tok }));
 });
 
 test("binding respects allowlist/pin exclusions, keeps quota-first tool-loop affinity, and attributes delayed usage accurately", async t => {
@@ -235,14 +242,153 @@ test("binding respects allowlist/pin exclusions, keeps quota-first tool-loop aff
   const aborted = await wrapped.streamSimple(m, normalizeContext({ messages: [{ role: "user", content: "cancel", timestamp: 4 }] }), { sessionId: "q2" }).result();
   assert.equal(aborted.stopReason, "aborted");
 
-  // Off-mode classify on bound session fails with sanitized ContinuityError and increments local continuity refusals.
+  // Native auxiliary requests remain usable after routing is disabled.
   policy = { mode: "off", accounts: [] };
   const badClassify = await wrapped.classify!(m as never, {} as never, { sessionId: "q1" } as never);
-  assert.equal(badClassify.stopReason, "error");
-  assert.match(badClassify.errorMessage ?? "", /Bound session cannot switch to native auth/);
+  assert.equal(badClassify.stopReason, "stop");
 
   const report = store.usageReport().join("\n");
   assert.match(report, /a: 3 requests · input 30 · output 15 · cache read 30 · cache write 0 · cache-read ratio 50\.0% · Pi catalog cost estimate \$0\.0600 · unknown cost requests 0 · provider reasoning removal observations 0 \(organization mismatch 0\)/);
   assert.match(report, /b: 2 requests · input 10 · output 5 · cache read 10 · cache write 0 · cache-read ratio 50\.0% · Pi catalog cost estimate \$0\.0200 · unknown cost requests 0/);
-  assert.match(report, /Local continuity refusals: 1/);
+  assert.match(report, /Local continuity refusals: 0/);
+});
+
+test("legacy transcript recovery preserves visible text and tool pairs without replaying opaque state", t => {
+  const root = mkdtempSync(join(tmpdir(), "jar-legacy-history-"));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  const c = new AccountContinuity(root);
+  const old: AssistantMessage = {
+    ...msg, responseId: "resp_foreign", content: [
+      { type: "thinking", thinking: "", thinkingSignature: "encrypted-foreign", redacted: true },
+      { type: "text", text: "Previous work", textSignature: "msg_foreign" },
+      { type: "toolCall", id: "call_old|fc_foreign", name: "read", arguments: { path: "src/main.ts" }, thoughtSignature: "foreign", namespace: "foreign" }
+    ]
+  };
+  const history = normalizeContext({ messages: [
+    { role: "user", content: "Fix project", timestamp: 0 },
+    old,
+    { role: "toolResult", toolCallId: "call_old|fc_foreign", toolName: "read", timestamp: 2, isError: false, content: [{ type: "text", text: "source" }] }
+  ] });
+  const before = JSON.stringify(history);
+  const options = { sessionId: "legacy", apiKey: token("A", "1") };
+  const identity = c.authorize(account, "gen", model, history, options);
+  const sanitized = c.portableContext(model, history, identity);
+  const serialized = JSON.stringify(sanitized);
+  assert.doesNotMatch(serialized, /encrypted-foreign|msg_foreign|resp_foreign|fc_foreign|foreign/);
+  assert.match(serialized, /Previous work/);
+  assert.match(serialized, /src\/main.ts/);
+  assert.match(serialized, /source/);
+  const a = sanitized.messages.find(m => m.role === "assistant") as AssistantMessage;
+  const call = a.content.find(b => b.type === "toolCall");
+  const result = sanitized.messages.find(m => m.role === "toolResult");
+  assert.ok(call && result?.role === "toolResult");
+  assert.equal(call.id, result.toolCallId);
+  assert.match(call.id, /^call_jar_[a-f0-9]{32}$/);
+  assert.equal(JSON.stringify(history), before, "no saved transcript mutation");
+  assert.deepEqual(c.portableContext(model, history, identity), sanitized, "deterministic replay");
+  assert.notEqual(c.wireOptions(options, identity, model)?.sessionId, options.sessionId);
+  assert.notEqual(c.wireOptions(options, identity, { ...model, id: "new-model" })?.sessionId, c.wireOptions(options, identity, model)?.sessionId);
+  // New messages from the actually dispatched account replay exactly on the same model.
+  c.record(old, identity);
+  assert.deepEqual(c.portableContext(model, history, identity), history);
+  const changedIdentity = c.authorize(account, "gen", model, history, { ...options, apiKey: token("B", "2") });
+  assert.notEqual(changedIdentity, identity);
+  assert.equal(JSON.stringify(c.portableContext(model, history, changedIdentity)), serialized);
+});
+
+test("real router keeps one visible session across legacy resume, provider/model switch, and native off", async t => {
+  const root = mkdtempSync(join(tmpdir(), "jar-provider-switch-"));
+  t.after(() => { rmSync(root, { recursive: true, force: true }); delete process.env.JAR_SWITCH_A; delete process.env.JAR_SWITCH_B; });
+  process.env.JAR_SWITCH_A = "routed-key-a";
+  process.env.JAR_SWITCH_B = "routed-key-b";
+  const store = new AccountStore(root);
+  const a = { ...model, provider: "openai", api: "openai-responses", id: "alpha", name: "Alpha", input: ["text"], reasoning: true, contextWindow: 1000, maxTokens: 100, cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 } } as Model<Api>;
+  const b = { ...a, provider: "anthropic", api: "anthropic-messages", id: "beta", name: "Beta" } as Model<Api>;
+  for (const [name, m, env] of [["a", a, "JAR_SWITCH_A"], ["b", b, "JAR_SWITCH_B"]] as const) {
+    store.reserve(name); store.save({ name, provider: m.provider, version: 1, auth: "env", env });
+  }
+  let seq = 10;
+  const dispatched: { key?: string; wire?: string; model: string; context: TranscriptContext }[] = [];
+  const makeProvider = (m: Model<Api>): Provider => {
+    const p: Provider = {
+      id: m.provider, name: m.provider, getModels: () => [m, { ...m, id: m.id + "-2" }],
+      auth: { apiKey: { name: "key", resolve: async () => ({ auth: { apiKey: "native-key" } }) } },
+      stream: (mm, cc, oo) => p.streamSimple(mm, cc, oo as SimpleStreamOptions),
+      streamSimple: (mm, cc, oo) => {
+        dispatched.push({ key: oo?.apiKey, wire: oo?.sessionId, model: mm.id, context: cc });
+        const stream = createAssistantMessageEventStream();
+        const answer: AssistantMessage = {
+          ...msg, provider: mm.provider, api: mm.api, model: mm.id, timestamp: ++seq, stopReason: "stop",
+          content: [{ type: "thinking", thinking: "", thinkingSignature: "signature-" + seq }, { type: "text", text: "work-" + seq }],
+          usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }
+        };
+        stream.push({ type: "start", partial: answer }); stream.push({ type: "done", reason: "stop", message: answer }); stream.end();
+        return stream;
+      }
+    };
+    return p;
+  };
+  let policy: { mode: "sticky" | "off"; accounts: string[] } = { mode: "sticky", accounts: [] };
+  const router = new AccountRouter(store, () => policy);
+  const pa = router.wrap(makeProvider(a)); const pb = router.wrap(makeProvider(b));
+  const legacy = { ...msg, provider: a.provider, api: a.api, model: a.id, responseId: "foreign-response", content: [{ type: "thinking" as const, thinking: "", thinkingSignature: "legacy-secret" }, { type: "text" as const, text: "legacy progress" }] };
+  const history = (...messages: AssistantMessage[]) => normalizeContext({ messages: [{ role: "user", content: "continue", timestamp: 1 }, ...messages] });
+  const options = { sessionId: "visible-session" };
+  store.currentSession = () => ({ id: "visible-session", hasHistory: () => true });
+  const one = await pa.streamSimple(a, history(legacy), options).result();
+  assert.equal(one.stopReason, "stop");
+  assert.match(JSON.stringify(dispatched.at(-1)?.context), /legacy progress/);
+  assert.doesNotMatch(JSON.stringify(dispatched.at(-1)?.context), /legacy-secret|foreign-response/);
+  const two = await pb.streamSimple(b, history(legacy, one), options).result();
+  assert.equal(two.stopReason, "stop");
+  assert.doesNotMatch(JSON.stringify(dispatched.at(-1)?.context), /signature-11|legacy-secret/);
+  assert.match(JSON.stringify(dispatched.at(-1)?.context), /work-11/);
+  assert.equal(store.continuity.binding("openai", options.sessionId)?.account, "a");
+  assert.equal(store.continuity.binding("anthropic", options.sessionId)?.account, "b");
+  const three = await pa.streamSimple(a, history(legacy, one, two), options).result();
+  assert.equal(three.stopReason, "stop");
+  assert.match(JSON.stringify(dispatched.at(-1)?.context), /signature-11/);
+  assert.doesNotMatch(JSON.stringify(dispatched.at(-1)?.context), /signature-12/);
+  const changed = { ...a, id: a.id + "-2" };
+  const four = await pa.streamSimple(changed, history(legacy, one, two, three), options).result();
+  assert.equal(four.stopReason, "stop");
+  assert.doesNotMatch(JSON.stringify(dispatched.at(-1)?.context), /signature-11|signature-12|signature-13/);
+  policy = { mode: "off", accounts: [] };
+  const nativeOptions = { ...options, apiKey: "native-key" };
+  const five = await pa.streamSimple(a, history(legacy, one, two, three, four), nativeOptions).result();
+  assert.equal(five.stopReason, "stop");
+  assert.doesNotMatch(JSON.stringify(dispatched.at(-1)?.context), /legacy-secret|signature-1[1-4]/);
+  assert.match(JSON.stringify(dispatched.at(-1)?.context), /work-14/);
+  const six = await pa.streamSimple(a, history(legacy, one, two, three, four, five), nativeOptions).result();
+  assert.equal(six.stopReason, "stop");
+  assert.match(JSON.stringify(dispatched.at(-1)?.context), /signature-15/);
+  assert.deepEqual(dispatched.map(e => e.key), ["routed-key-a", "routed-key-b", "routed-key-a", "routed-key-a", "native-key", "native-key"]);
+  assert.equal(dispatched[0]?.wire, dispatched[2]?.wire);
+  assert.equal(dispatched[4]?.wire, dispatched[5]?.wire);
+  assert.notEqual(dispatched[0]?.wire, dispatched[4]?.wire);
+  assert.notEqual(dispatched[0]?.wire, dispatched[3]?.wire);
+  assert.equal(options.sessionId, "visible-session");
+});
+
+test("previous session-wide bindings migrate only to their original provider without losing affinity", t => {
+  const root = mkdtempSync(join(tmpdir(), "jar-legacy-binding-"));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  const c = new AccountContinuity(root);
+  const options = { sessionId: "old-session", apiKey: token("A","1") };
+  const identity = c.authorize(account, "gen", model, context(), options);
+  const dir = join(root, ".continuity-v1");
+  const key = readFileSync(join(dir, "key"), "utf8");
+  const hash = (value: unknown) => createHmac("sha256", key).update(JSON.stringify(value)).digest("hex");
+  unlinkSync(join(dir, "session-provider-" + hash([options.sessionId, model.provider])));
+  unlinkSync(join(dir, "routed-session-" + hash(options.sessionId)));
+  writeFileSync(join(dir, "session-" + hash(options.sessionId)),
+    JSON.stringify({ version: 1, provider: model.provider, account: account.name, identity }), { mode: 0o600 });
+  const otherModel = { ...model, provider: "anthropic", api: "anthropic-messages" } as Model<Api>;
+  assert.equal(c.binding(otherModel.provider, options.sessionId), undefined);
+  assert.equal(c.binding(model.provider, options.sessionId)?.account, "a");
+  const otherAccount = { ...account, provider: otherModel.provider, name: "other", auth: "env" as const, env: "TEST" };
+  c.authorize(otherAccount, "gen-b", otherModel, context(msg), { ...options, apiKey: "other-key" });
+  assert.equal(c.binding(otherModel.provider, options.sessionId)?.account, "other");
+  assert.equal(c.authorize(account, "gen", model, context(), options), identity);
+  assert.equal(c.binding(model.provider, options.sessionId)?.account, "a");
 });
