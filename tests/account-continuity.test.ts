@@ -114,5 +114,135 @@ test("native runtime dispatch binds the session and never forwards history to a 
   const report = store.usageReport().join("\n");
   assert.match(report,/cache read/);
   assert.match(report,/organization mismatch 3/); // repeated observation, not unique item count
+  assert.match(report,/Local continuity refusals: 2/); // cross-session history refusal + off-mode native refusal
   assert.doesNotMatch(report,/same-opaque-item|first|second/);
+});
+
+test("missing JWT claims, native source changes, and endpoint changes fall back conservatively", t => {
+  const root = mkdtempSync(join(tmpdir(), "jar-continuity-claims-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const c = new AccountContinuity(root);
+  const partialJwt = (nonce: string) =>
+    "header." + Buffer.from(JSON.stringify({ sub: "same", nonce })).toString("base64url") + ".sig";
+  // Missing iss and chatgpt_account_id -> falls back to exact-credential bytes, so token change fails closed.
+  const id = c.authorize(account, "gen", model, context(), { sessionId: "partial", apiKey: partialJwt("1") });
+  assert.equal(c.authorize(account, "gen", model, context(), { sessionId: "partial", apiKey: partialJwt("1") }), id);
+  assert.throws(() => c.authorize(account, "gen", model, context(), { sessionId: "partial", apiKey: partialJwt("2") }), /bound/);
+  // Source and baseUrl are part of identity.
+  const nativeAcc = { ...account, source: "native" as const };
+  const tok = token("A", "1");
+  c.authorize(nativeAcc, "gen", model, context(), { sessionId: "native-s", apiKey: tok });
+  assert.throws(() => c.authorize(account, "gen", model, context(), { sessionId: "native-s", apiKey: tok }), /bound/);
+  assert.throws(() => c.authorize(nativeAcc, "gen", { ...model, baseUrl: "https://other.invalid" } as Model<Api>, context(), { sessionId: "native-s", apiKey: tok }), /bound/);
+});
+
+test("binding respects allowlist/pin exclusions, keeps quota-first tool-loop affinity, and attributes delayed usage accurately", async t => {
+  const root = mkdtempSync(join(tmpdir(), "jar-account-matrix-"));
+  t.after(() => { rmSync(root, { recursive: true, force: true }); delete process.env.JAR_MTX_A; delete process.env.JAR_MTX_B; });
+  process.env.JAR_MTX_A = "key-a";
+  process.env.JAR_MTX_B = "key-b";
+  const store = new AccountStore(root);
+  const m = { ...model, provider: "openai", api: "openai-responses", name: "Fixture", reasoning: true, input: ["text"], contextWindow: 1000, maxTokens: 100, cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 } } as Model<Api>;
+  for (const [name, env] of [["a", "JAR_MTX_A"], ["b", "JAR_MTX_B"]] as const) {
+    store.reserve(name);
+    store.save({ name, provider: m.provider, version: 1, auth: "env", env });
+  }
+  const future = Date.now() + 3_600_000;
+  store.updateHealth("a", () => ({ checkedAt: Date.now(), quota: { fiveHour: { used: 20, resetsAt: future } } }));
+  store.updateHealth("b", () => ({ checkedAt: Date.now(), quota: { fiveHour: { used: 80, resetsAt: future } } }));
+  let seq = 0;
+  let releaseDelayed: (() => void) | undefined;
+  let delayedStarted: (() => void) | undefined;
+  let delayNext = false;
+  let abortNext = false;
+  const dispatched: string[] = [];
+  const provider: Provider = {
+    id: "openai", name: "Fixture", auth: { apiKey: { name: "key", resolve: async () => ({ auth: { apiKey: "native" } }) } }, getModels: () => [m],
+    stream: (mm, cc, oo) => provider.streamSimple(mm, cc, oo as SimpleStreamOptions),
+    streamSimple: (_m, _c, options) => {
+      dispatched.push(options?.apiKey ?? "none");
+      const stream = createAssistantMessageEventStream();
+      void (async () => {
+        if (abortNext) {
+          abortNext = false;
+          const zeroUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+          stream.push({ type: "error", reason: "aborted", error: { ...msg, provider: m.provider, api: m.api, model: m.id, content: [], stopReason: "aborted", usage: zeroUsage } });
+          stream.end();
+          return;
+        }
+        if (delayNext) {
+          delayNext = false;
+          delayedStarted?.();
+          await new Promise<void>(resolve => { releaseDelayed = resolve; });
+        }
+        // Older Pi compatibility: no diagnostics property on assistant message.
+        const response: AssistantMessage = {
+          role: "assistant", provider: m.provider, api: m.api, model: m.id, timestamp: ++seq, stopReason: "stop",
+          content: [{ type: "thinking", thinking: "", thinkingSignature: "sig-" + seq }, { type: "toolCall", id: "call-" + seq, name: "read", arguments: {} }],
+          usage: { input: 10, output: 5, cacheRead: 10, cacheWrite: 0, totalTokens: 25, cost: { input: 0.01, output: 0.01, cacheRead: 0, cacheWrite: 0, total: 0.02 } }
+        };
+        stream.push({ type: "start", partial: response });
+        stream.push({ type: "done", reason: "stop", message: response });
+        stream.end();
+      })();
+      return stream;
+    },
+    classify: async (_m, _c, _o) => ({
+      api: m.api, answers: {}, model: m.id, provider: m.provider, stopReason: "stop", timestamp: ++seq,
+      usage: { input: 4, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 5, cost: { input: 0.004, output: 0.001, cacheRead: 0, cacheWrite: 0, total: 0.005 } }
+    })
+  };
+  let policy: { mode: "quota-first" | "off"; accounts: string[]; pinned?: Record<string, string> } = { mode: "quota-first", accounts: [] };
+  const router = new AccountRouter(store, () => policy);
+  const wrapped = router.wrap(provider);
+
+  // Quota-first picks "a" (80% > 20%) for session "q1", then keeps "a" on tool loop even after "b" has more quota.
+  const turn1 = await wrapped.streamSimple(m, normalizeContext({ messages: [{ role: "user", content: "hi", timestamp: 1 }] }), { sessionId: "q1" }).result();
+  assert.equal(turn1.stopReason, "stop");
+  assert.equal(dispatched.at(-1), "key-a");
+  store.updateHealth("a", () => ({ checkedAt: Date.now(), quota: { fiveHour: { used: 90, resetsAt: future } } }));
+  store.updateHealth("b", () => ({ checkedAt: Date.now(), quota: { fiveHour: { used: 5, resetsAt: future } } }));
+  const toolLoopCtx = normalizeContext({ messages: [
+    { role: "user", content: "hi", timestamp: 1 },
+    turn1,
+    { role: "toolResult", toolCallId: "call-1", toolName: "read", content: [{ type: "text", text: "ok" }], isError: false, timestamp: 2 }
+  ] });
+  const turn2 = await wrapped.streamSimple(m, toolLoopCtx, { sessionId: "q1" }).result();
+  assert.equal(turn2.stopReason, "stop");
+  assert.equal(dispatched.at(-1), "key-a");
+
+  // Profile allowlist excluding "a" or pinning "b" refuses instead of silently switching session "q1".
+  policy = { mode: "quota-first", accounts: ["b"] };
+  assert.equal((await wrapped.streamSimple(m, toolLoopCtx, { sessionId: "q1" }).result()).stopReason, "error");
+  policy = { mode: "quota-first", accounts: [], pinned: { openai: "b" } };
+  assert.equal((await wrapped.streamSimple(m, toolLoopCtx, { sessionId: "q1" }).result()).stopReason, "error");
+  policy = { mode: "quota-first", accounts: [] };
+
+  // Delayed usage during concurrent account switch still attributes to original dispatched account "a".
+  delayNext = true;
+  const started = new Promise<void>(resolve => { delayedStarted = resolve; });
+  const inFlight = wrapped.streamSimple(m, toolLoopCtx, { sessionId: "q1" }).result();
+  await started;
+  policy = { mode: "quota-first", accounts: [], pinned: { openai: "b" } };
+  const otherSession = await wrapped.streamSimple(m, normalizeContext({ messages: [{ role: "user", content: "other", timestamp: 3 }] }), { sessionId: "q2" }).result();
+  assert.equal(otherSession.stopReason, "stop");
+  assert.equal(dispatched.at(-1), "key-b");
+  releaseDelayed?.();
+  assert.equal((await inFlight).stopReason, "stop");
+
+  // Canceled request with zero usage does not inflate unknownCost.
+  abortNext = true;
+  const aborted = await wrapped.streamSimple(m, normalizeContext({ messages: [{ role: "user", content: "cancel", timestamp: 4 }] }), { sessionId: "q2" }).result();
+  assert.equal(aborted.stopReason, "aborted");
+
+  // Off-mode classify on bound session fails with sanitized ContinuityError and increments local continuity refusals.
+  policy = { mode: "off", accounts: [] };
+  const badClassify = await wrapped.classify!(m as never, {} as never, { sessionId: "q1" } as never);
+  assert.equal(badClassify.stopReason, "error");
+  assert.match(badClassify.errorMessage ?? "", /Bound session cannot switch to native auth/);
+
+  const report = store.usageReport().join("\n");
+  assert.match(report, /a: 3 requests · input 30 · output 15 · cache read 30 · cache write 0 · cache-read ratio 50\.0% · Pi catalog cost estimate \$0\.0600 · unknown cost requests 0 · provider reasoning removal observations 0 \(organization mismatch 0\)/);
+  assert.match(report, /b: 2 requests · input 10 · output 5 · cache read 10 · cache write 0 · cache-read ratio 50\.0% · Pi catalog cost estimate \$0\.0200 · unknown cost requests 0/);
+  assert.match(report, /Local continuity refusals: 1/);
 });

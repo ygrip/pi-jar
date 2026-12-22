@@ -621,11 +621,15 @@ export class AccountRouter {
             ...this.cleanOptions(options), onResponse: this.observeResponse(state, options?.onResponse)
           }); }
           finally { this.release(state); }
-        } catch {
+        } catch (error) {
+          if (error instanceof ContinuityError) this.store.recordContinuityRejection?.(error);
           let stopReason: "error" | "aborted" = "error";
           if (options?.signal?.aborted) stopReason = "aborted";
+          const errorMessage = stopReason === "aborted" ? "Request aborted"
+            : error instanceof RoutingError || error instanceof ContinuityError ? error.message
+            : "Image account routing failed; check /jar accounts";
           return { api: model.api, output: [], model: model.id, provider: model.provider,
-            stopReason, errorMessage: "Image account routing failed; check /jar accounts", timestamp: this.now() };
+            stopReason, errorMessage, timestamp: this.now() };
         }
       }),
       classify: provider.classify && (async (model, context, options) => {
@@ -639,11 +643,15 @@ export class AccountRouter {
             ...this.cleanOptions(options), onResponse: this.observeResponse(state, options?.onResponse)
           }); }
           finally { this.release(state); }
-        } catch {
+        } catch (error) {
+          if (error instanceof ContinuityError) this.store.recordContinuityRejection?.(error);
           let stopReason: "error" | "aborted" = "error";
           if (options?.signal?.aborted) stopReason = "aborted";
+          const errorMessage = stopReason === "aborted" ? "Request aborted"
+            : error instanceof RoutingError || error instanceof ContinuityError ? error.message
+            : "Classifier account routing failed; check /jar accounts";
           return { api: model.api, answers: {}, model: model.id, provider: model.provider,
-            stopReason, errorMessage: "Classifier account routing failed; check /jar accounts", timestamp: this.now() };
+            stopReason, errorMessage, timestamp: this.now() };
         }
       }),
       fetchDeferred: provider.fetchDeferred && ((model, handle, options) => {
@@ -670,6 +678,7 @@ export class AccountRouter {
       this.store.continuity.rejectNative(model, context, guarded);
       return simple ? provider.streamSimple(model, context, options as SimpleStreamOptions) : provider.stream(model, context, options as ApiStreamOptions<Api>);
     } catch (error) {
+      if (error instanceof ContinuityError) this.store.recordContinuityRejection?.(error);
       const output = createAssistantMessageEventStream();
       const message = failureMessage(model, error, options?.signal);
       output.push({ type: "error", reason: message.stopReason as "error" | "aborted", error: message });
@@ -690,7 +699,7 @@ export class AccountRouter {
           options.signal?.throwIfAborted();
           if ("deferred" in options && options.deferred) throw new RoutingError("Deferred requests require account routing off");
           const bound = this.store.continuity.binding(provider.id, guarded?.sessionId);
-          if (bound && bound.provider !== provider.id) throw new RoutingError("Session is bound to another provider; use an explicit fresh handoff");
+          if (bound && bound.provider !== provider.id) throw new ContinuityError("Session is bound to another provider; use an explicit fresh handoff");
           if (bound && tried.size) throw new RoutingError("Bound account is rate limited; wait for reset or start a fresh session");
           const state = await this.select(provider, model, tried, settings, options.signal, bound?.account);
           tried.add(state.definition.name);
@@ -736,6 +745,7 @@ export class AccountRouter {
           return;
         }
       } catch (error) {
+        if (error instanceof ContinuityError) this.store.recordContinuityRejection?.(error);
         const message = failureMessage(model, error, options.signal);
         output.push({ type: "error", reason: message.stopReason as "error" | "aborted", error: message });
         output.end();

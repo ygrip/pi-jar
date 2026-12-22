@@ -1536,6 +1536,13 @@ test("handoff is explicit and opens a blank native session without passing a par
   approved=true;
   await accounts.command("handoff openai b",ctx as never);
   assert.equal(launches,1); assert.equal((policy as AccountRoutingSettings).pinned?.openai,"b");
+  // Headless, busy, and excluded accounts fail closed without launching a session or mutating policy.
+  await assert.rejects(() => accounts.command("handoff openai b", { ...ctx, hasUI: false } as never), /idle interactive/);
+  await assert.rejects(() => accounts.command("handoff openai b", { ...ctx, isIdle: () => false } as never), /idle interactive/);
+  policy = { mode: "sticky", accounts: ["a"] };
+  await assert.rejects(() => accounts.command("handoff openai b", ctx as never), /unavailable or excluded/);
+  assert.equal(launches, 1);
+  assert.equal(policy.pinned, undefined);
 });
 
 test("invalidated native account runtime drains in-flight dispatch before optional disposal", async t => {
