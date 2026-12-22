@@ -1573,3 +1573,17 @@ test("invalidated native account runtime drains in-flight dispatch before option
   f.router.invalidate("a");
   assert.deepEqual(disposed,["a"]);
 });
+
+test("pin feedback explains immutable whole-session binding and fresh handoff", t => {
+  const f = fixture(t);
+  let settings: AccountRoutingSettings = {mode:"sticky",accounts:[]};
+  const accounts = new Accounts({} as never,()=>settings, value=>{settings=value;},f.directory);
+  const account = accounts.store.list().find(item=>item.name==="a")!;
+  accounts.store.continuity.authorize(account,accounts.store.health("a").credentialGeneration,model,context,{sessionId:"session",apiKey:"key-a"});
+  accounts.store.currentSession=()=>({id:"session",hasHistory:()=>true});
+  const notices:string[]=[];
+  accounts.pin("openai","b",{ui:{notify:(msg:string)=>notices.push(msg)}} as never);
+  assert.match(notices.join("\n"), /Current session stays bound to openai\/a/);
+  assert.match(notices.join("\n"), /handoff/);
+  assert.equal(accounts.store.continuity.binding("openai","session")?.account,"a");
+});

@@ -278,8 +278,11 @@ export class Accounts {
     // Automatic while routing is off must preserve native Pi authentication.
     const active = { ...rest, mode: name && rest.mode === "off" ? "sticky" as const : rest.mode };
     this.update(Object.keys(nextPinned).length ? { ...active, pinned: nextPinned } : active, ctx);
-    ctx.ui.notify(name ? `Pinned ${providerId} to ${name} (no automatic failover to another account for this provider)`
-      : `Automatic account selection restored for ${providerId}`, "info");
+    const session = this.store.currentSession?.();
+    const bound = session && this.store.continuity.binding(providerId, session.id);
+    const notice = name ? `Pinned ${providerId} to ${name} (no automatic failover to another account for this provider)`
+      : `Automatic account selection restored for ${providerId}`;
+    ctx.ui.notify(notice + (bound ? `\nCurrent session stays bound to ${bound.provider}/${bound.account}; use /jar accounts handoff to start a fresh session.` : ""), "info");
   }
 
   /** Sign out without touching another provider or Pi's primary credentials. */
@@ -415,7 +418,12 @@ export class Accounts {
       });
       const policy = this.settings();
       const state = isUnsafeRouting(policy) ? `BLOCKED, unsafe policy (${policy.invalid}); reset with /jar accounts mode off|sticky|round-robin|quota-first` : policy.mode;
-      ctx.ui.notify(`Account routing: ${state}\n${rows.join("\n") || "No accounts configured"}`, "info");
+      const session = this.store.currentSession?.();
+      const bound = session && this.store.continuity.binding("", session.id);
+      const continuity = bound ? `Session bound to ${bound.provider}/${bound.account}. Strategy/pin changes affect new sessions, not this binding. Use /jar accounts handoff PROVIDER NAME for a fresh session.`
+        : session?.hasHistory() && policy.mode !== "off" ? "Legacy session history has no verified account binding. Start a fresh session; old content will not be transferred."
+        : "New sessions select an eligible account; continuous routed history stays with that provider/account.";
+      ctx.ui.notify(`Account routing: ${state}\n${continuity}\n${rows.join("\n") || "No accounts configured"}`, "info");
       return;
     }
     if (action === "usage" && !providerId) {
