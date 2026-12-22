@@ -159,11 +159,11 @@ test("pin commands validate provider ownership, persist profile policy, and clea
     "invalid pinned identities lock routing instead of turning it off");
 });
 
-test("429 retries once per account before output, with shared cooldown", async t => {
+test("429 does not cross an unknown account boundary, with shared cooldown", async t => {
   const f = fixture(t); f.fail(429);
   const runtime = createModels(); runtime.setProvider(f.router.wrap(f.provider));
   const result = await runtime.streamSimple(model, context).result();
-  assert.equal(result.stopReason, "stop"); assert.deepEqual(f.calls, ["key-a", "key-b"]);
+  assert.equal(result.stopReason, "error"); assert.deepEqual(f.calls, ["key-a"]);
   assert.ok(f.store.health("a").blockedUntil! > Date.now());
   const other = new AccountRouter(f.store, () => ({ mode: "sticky", accounts: [] }));
   await other.wrap(f.provider).streamSimple(model, context).result();
@@ -382,15 +382,15 @@ test("health updates from separate processes are serialized: no lost cooldowns o
   assert.throws(() => lstatSync(join(f.store.root, "a", "health.lock")), /ENOENT/, "the lock is released");
 });
 
-test("a routing policy change during a request does not alter its 429 retry", async t => {
+test("a routing policy change during a request does not authorize cross-account retry", async t => {
   const f = fixture(t); f.fail(429);
   const provider = f.router.wrap(f.provider);
   const pending = provider.streamSimple(model, context).result();
   f.allow(["a"]);
   f.setMode("off");
   const result = await pending;
-  assert.equal(result.stopReason, "stop", "the retry used the policy captured at dispatch");
-  assert.deepEqual(f.calls, ["key-a", "key-b"]);
+  assert.equal(result.stopReason, "error", "the policy cannot authorize cross-account retry");
+  assert.deepEqual(f.calls, ["key-a"]);
   await provider.streamSimple(model, context).result();
   assert.equal(f.calls.at(-1), "missing", "the next request uses the new policy");
 });
@@ -623,7 +623,9 @@ test("routing does not await delayed quota endpoints and validates only the pref
         stream.end();
         return stream;
       }
-    })
+    }),
+    continuityOptions: (_provider: string, options: SimpleStreamOptions | undefined) => options,
+    continuity: { binding: () => undefined, rejectNative: () => {} },
   } as unknown as AccountStore;
   const native: Provider = {
     id: providerId, name: "Codex", auth: { oauth: {} as Provider["auth"]["oauth"] },
@@ -823,7 +825,9 @@ test("a hung catalog check is skipped after its time limit instead of blocking l
         stream.end();
         return stream;
       }
-    })
+    }),
+    continuityOptions: (_provider: string, options: SimpleStreamOptions | undefined) => options,
+    continuity: { binding: () => undefined, rejectNative: () => {} },
   } as unknown as AccountStore;
   const native: Provider = {
     id: providerId, name: "Codex", auth: { oauth: {} as Provider["auth"]["oauth"] },
@@ -927,7 +931,9 @@ test("quota probes for a large pool run at most four at a time per provider and 
         stream.end();
         return stream;
       }
-    })
+    }),
+    continuityOptions: (_provider: string, options: SimpleStreamOptions | undefined) => options,
+    continuity: { binding: () => undefined, rejectNative: () => {} },
   } as unknown as AccountStore;
   const native: Provider = { id: providerId, name: "Codex", auth: { oauth: {} as Provider["auth"]["oauth"] }, getModels: () => [routedModel],
     stream: () => { throw new Error("unused"); }, streamSimple: () => { throw new Error("unused"); } };
@@ -1167,7 +1173,9 @@ function catalogRouter(accounts: CatalogAccount[], settings: AccountRoutingSetti
           return stream;
         }
       });
-    }
+    },
+    continuityOptions: (_provider: string, options: SimpleStreamOptions | undefined) => options,
+    continuity: { binding: () => undefined, rejectNative: () => {} },
   } as unknown as AccountStore;
   const native: Provider = {
     id: CODEX, name: "Codex", auth: { oauth: {} as Provider["auth"]["oauth"] },
@@ -1426,7 +1434,9 @@ function quotaRouter(now: () => number, fetched: string[]) {
         stream.end();
         return stream;
       }
-    })
+    }),
+    continuityOptions: (_provider: string, options: SimpleStreamOptions | undefined) => options,
+    continuity: { binding: () => undefined, rejectNative: () => {} },
   } as unknown as AccountStore;
   const native: Provider = {
     id: CODEX, name: "Codex", auth: { oauth: {} as Provider["auth"]["oauth"] }, getModels: () => [newModel],
@@ -1471,7 +1481,9 @@ function quotaReportRouter(definitions: { name: string; auth: "oauth" | "env"; c
     health: () => health,
     updateHealth: (_name: string, change: (current: object) => object) => change(health),
     ensureCredentialGeneration: () => {},
-    models: () => Promise.resolve({ getAuth: async () => ({ auth: { apiKey: "unused" }, source: "oauth" }) })
+    models: () => Promise.resolve({ getAuth: async () => ({ auth: { apiKey: "unused" }, source: "oauth" }) }),
+    continuityOptions: (_provider: string, options: SimpleStreamOptions | undefined) => options,
+    continuity: { binding: () => undefined, rejectNative: () => {} },
   } as unknown as AccountStore;
   const native: Provider = {
     id: CODEX, name: "Codex", auth: { oauth: {} as Provider["auth"]["oauth"] }, getModels: () => [newModel],
@@ -1502,4 +1514,76 @@ test("quota refresh reports updated, failed, empty, env-only and signed-out acco
     { account: "env", status: "skipped: usage lookup needs an OAuth login", ok: false },
     { account: "out", status: "skipped: not signed in or credential unreadable", ok: false }
   ]);
+});
+
+test("handoff is explicit and opens a blank native session without passing a parent or setup transcript", async t => {
+  const f = fixture(t);
+  let policy: AccountRoutingSettings = { mode: "sticky", accounts: [] };
+  const accounts = new Accounts({} as never, () => policy, value => { policy = value; }, f.directory);
+  let approved = false;
+  let launches = 0;
+  const ctx = { isIdle:()=>true,hasUI:true,ui:{confirm:async()=>approved,notify:()=>{}},
+    newSession:async(options: {withSession?: (ctx:unknown)=>Promise<void>; parentSession?: string; setup?: unknown})=>{
+      launches++;
+      assert.equal(options.parentSession,undefined);
+      assert.equal(options.setup,undefined);
+      await options.withSession?.(ctx);
+      return {cancelled:false};
+    }
+  };
+  await accounts.command("handoff openai b",ctx as never);
+  assert.equal(launches,0); assert.equal(policy.pinned,undefined);
+  approved=true;
+  await accounts.command("handoff openai b",ctx as never);
+  assert.equal(launches,1); assert.equal((policy as AccountRoutingSettings).pinned?.openai,"b");
+  // Headless, busy, and excluded accounts fail closed without launching a session or mutating policy.
+  await assert.rejects(() => accounts.command("handoff openai b", { ...ctx, hasUI: false } as never), /idle interactive/);
+  await assert.rejects(() => accounts.command("handoff openai b", { ...ctx, isIdle: () => false } as never), /idle interactive/);
+  policy = { mode: "sticky", accounts: ["a"] };
+  await assert.rejects(() => accounts.command("handoff openai b", ctx as never), /unavailable or excluded/);
+  assert.equal(launches, 1);
+  assert.equal(policy.pinned, undefined);
+});
+
+test("invalidated native account runtime drains in-flight dispatch before optional disposal", async t => {
+  const f = fixture(t);
+  const original = f.store.models.bind(f.store);
+  const disposed: string[] = [];
+  f.store.models = async (account, provider) => {
+    const runtime = await original(account,provider);
+    const disposable = runtime as typeof runtime & {dispose?: () => void | Promise<void>};
+    const native = disposable.dispose?.bind(disposable);
+    disposable.dispose = async () => { disposed.push(account.name); await native?.(); };
+    return runtime;
+  };
+  let release!: () => void, sent!: () => void;
+  const gate = new Promise<void>(resolve => { release=resolve; });
+  const dispatched = new Promise<void>(resolve => { sent=resolve; });
+  const provider: Provider = {...f.provider, streamSimple:(m,c,o)=>f.provider.streamSimple(m,c,{...o,onResponse:async(value,model)=>{
+    sent(); await gate; await o?.onResponse?.(value,model);
+  }})};
+  const pending = f.router.wrap(provider).streamSimple(model,context).result();
+  await dispatched;
+  f.router.invalidate("a");
+  assert.deepEqual(disposed,[]);
+  release();
+  await pending;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(disposed,["a"]);
+  f.router.invalidate("a");
+  assert.deepEqual(disposed,["a"]);
+});
+
+test("pin feedback explains immutable whole-session binding and fresh handoff", t => {
+  const f = fixture(t);
+  let settings: AccountRoutingSettings = {mode:"sticky",accounts:[]};
+  const accounts = new Accounts({} as never,()=>settings, value=>{settings=value;},f.directory);
+  const account = accounts.store.list().find(item=>item.name==="a")!;
+  accounts.store.continuity.authorize(account,accounts.store.health("a").credentialGeneration,model,context,{sessionId:"session",apiKey:"key-a"});
+  accounts.store.currentSession=()=>({id:"session",hasHistory:()=>true});
+  const notices:string[]=[];
+  accounts.pin("openai","b",{ui:{notify:(msg:string)=>notices.push(msg)}} as never);
+  assert.match(notices.join("\n"), /Current session stays bound to openai\/a/);
+  assert.match(notices.join("\n"), /handoff/);
+  assert.equal(accounts.store.continuity.binding("openai","session")?.account,"a");
 });

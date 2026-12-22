@@ -3,6 +3,7 @@ import {
   type AssistantMessageEventStream, type Model, type Provider, type ProviderResponse,
   type SimpleStreamOptions, type TranscriptContext, type AnyModel, type ProviderHeaders
 } from "@earendil-works/pi-ai";
+import { ContinuityError } from "./account-continuity.ts";
 import type { AccountDefinition, AccountHealth, AccountStore } from "./account-store.ts";
 import { isUnsafeRouting, type AccountRoutingSettings } from "./account-settings.ts";
 import { fetchQuota, quotaWindowReset, QUOTA_TTL_MS, type Quota, type QuotaProvider } from "./quota.ts";
@@ -32,6 +33,7 @@ interface AccountState {
   health: AccountHealth;
   pending?: Promise<void>;
   invalidated?: boolean;
+  disposing?: boolean;
   nextCheck: number;
   /** Sanitized result of the last usage lookup; read by the explicit refresh report. */
   quotaOutcome?: QuotaOutcome;
@@ -79,7 +81,7 @@ function failureMessage(model: Model<Api>, error: unknown, signal?: AbortSignal)
   let stopReason: "aborted" | "error" = "error";
   let errorMessage = "Account routing failed; check /jar accounts and account credentials";
   if (signal?.aborted) { stopReason = "aborted"; errorMessage = "Request aborted"; }
-  else if (error instanceof RoutingError) errorMessage = error.message;
+  else if (error instanceof RoutingError || error instanceof ContinuityError) errorMessage = error.message;
   return { role: "assistant", content: [], api: model.api, provider: model.provider, model: model.id,
     timestamp: Date.now(), stopReason, errorMessage,
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
@@ -101,6 +103,7 @@ export class AccountRouter {
   onRoute?: (account: string, provider: string, health: AccountHealth) => void;
   onQuotaChange?: () => void;
   configurationError?: string;
+
   private states = new Map<string, AccountState>();
   private sticky = new Map<string, string>();
   private cursor = new Map<string, number>();
@@ -132,7 +135,7 @@ export class AccountRouter {
     }
     let state = this.states.get(account.name);
     if (state && !this.sameIdentity(state, account, health)) {
-      state.invalidated = true;
+      this.retire(state);
       this.states.delete(account.name);
       this.dropLastUsed(account.name);
       state = undefined;
@@ -143,6 +146,23 @@ export class AccountRouter {
     }
     state.health = health;
     return state;
+  }
+  /** Pi 1.11 exposes native runtime disposal; older supported runtimes do not.
+   * Retire only once after active provider calls have drained. Native disposal
+   * fences pending refresh/persistence; existing generation guards remain authoritative.
+   */
+  private retire(state: AccountState): void {
+    state.invalidated = true;
+    if (state.inFlight || state.disposing) return;
+    state.disposing = true;
+    void state.models.then(runtime => {
+      const disposable = runtime as typeof runtime & { dispose?: () => void | Promise<void> };
+      return disposable.dispose?.();
+    }).catch(() => { /* retired runtime must not fail a later account request */ });
+  }
+  private release(state: AccountState): void {
+    state.inFlight--;
+    if (state.invalidated) this.retire(state);
   }
   private sameIdentity(state: AccountState, account: AccountDefinition, health: AccountHealth): boolean {
     const known = state.definition;
@@ -230,7 +250,7 @@ export class AccountRouter {
     return state.resetProbeAt === undefined || now - state.resetProbeAt >= QUOTA_RESET_REPROBE_MIN_MS;
   }
   /** `settings` is the policy captured when the request was dispatched; retries reuse it. */
-  private async select(provider: Provider, model: AnyModel, tried: Set<string>, settings: AccountRoutingSettings, signal?: AbortSignal): Promise<AccountState> {
+  private async select(provider: Provider, model: AnyModel, tried: Set<string>, settings: AccountRoutingSettings, signal?: AbortSignal, bound?: string): Promise<AccountState> {
     if (this.configurationError) throw new RoutingError(this.configurationError);
     if (isUnsafeRouting(settings)) throw new RoutingError(`Account routing policy is unsafe (${settings.invalid}); reset it with /jar accounts mode`);
     // Provider IDs are the credential boundary. Model IDs are not globally unique,
@@ -245,6 +265,7 @@ export class AccountRouter {
     const accounts: AccountDefinition[] = [];
     for (const account of this.store.list()) {
       if (account.provider !== provider.id) continue;
+      if (bound && account.name !== bound) continue;
       const exclusion = this.exclusionReason(account, settings, pinnedName, tried);
       if (exclusion) {
         rejections.push(`${account.name}: ${exclusion}`);
@@ -501,7 +522,7 @@ export class AccountRouter {
   invalidate(name: string): void {
     const state = this.states.get(name);
     if (state) {
-      state.invalidated = true;
+      this.retire(state);
       if (this.sticky.get(state.definition.provider) === name) {
         this.onRoute?.(name, state.definition.provider, {});
       }
@@ -559,8 +580,8 @@ export class AccountRouter {
       }
     };
   }
-  wrap(provider: Provider): Provider {
-    const active = () => this.settings().mode !== "off";
+  wrap(provider: Provider, managed: () => boolean = () => true): Provider {
+    const active = () => this.settings().mode !== "off" && managed();
     const originalKey = provider.auth.apiKey;
     return { ...provider,
       auth: { oauth: this.routingOAuth(provider, active), apiKey: {
@@ -590,33 +611,47 @@ export class AccountRouter {
         return provider.filterAllModels!(models, credential);
       }),
       generateImages: provider.generateImages && (async (model, context, options) => {
-        if (!active()) return provider.generateImages!(model, context, options);
         try {
-          const state = await this.select(provider, model, new Set(), this.settings(), options?.signal);
+          const guarded = this.store.continuityOptions(provider.id, options as unknown as SimpleStreamOptions, active());
+          const bound = this.store.continuity.binding(provider.id, guarded?.sessionId);
+          if (!active()) { if (bound) throw new ContinuityError("Bound session cannot switch to native auth"); return provider.generateImages!(model, context, options); }
+          if (bound && bound.provider !== provider.id) throw new ContinuityError("Bound session cannot change provider");
+          const state = await this.select(provider, model, new Set(), this.settings(), options?.signal, bound?.account);
           try { return await (await state.models).generateImages(model, context, {
             ...this.cleanOptions(options), onResponse: this.observeResponse(state, options?.onResponse)
           }); }
-          finally { state.inFlight--; }
-        } catch {
+          finally { this.release(state); }
+        } catch (error) {
+          if (error instanceof ContinuityError) this.store.recordContinuityRejection?.(error);
           let stopReason: "error" | "aborted" = "error";
           if (options?.signal?.aborted) stopReason = "aborted";
+          const errorMessage = stopReason === "aborted" ? "Request aborted"
+            : error instanceof RoutingError || error instanceof ContinuityError ? error.message
+            : "Image account routing failed; check /jar accounts";
           return { api: model.api, output: [], model: model.id, provider: model.provider,
-            stopReason, errorMessage: "Image account routing failed; check /jar accounts", timestamp: this.now() };
+            stopReason, errorMessage, timestamp: this.now() };
         }
       }),
       classify: provider.classify && (async (model, context, options) => {
-        if (!active()) return provider.classify!(model, context, options);
         try {
-          const state = await this.select(provider, model, new Set(), this.settings(), options?.signal);
+          const guarded = this.store.continuityOptions(provider.id, options as unknown as SimpleStreamOptions, active());
+          const bound = this.store.continuity.binding(provider.id, guarded?.sessionId);
+          if (!active()) { if (bound) throw new ContinuityError("Bound session cannot switch to native auth"); return provider.classify!(model, context, options); }
+          if (bound && bound.provider !== provider.id) throw new ContinuityError("Bound session cannot change provider");
+          const state = await this.select(provider, model, new Set(), this.settings(), options?.signal, bound?.account);
           try { return await (await state.models).classify(model, context, {
             ...this.cleanOptions(options), onResponse: this.observeResponse(state, options?.onResponse)
           }); }
-          finally { state.inFlight--; }
-        } catch {
+          finally { this.release(state); }
+        } catch (error) {
+          if (error instanceof ContinuityError) this.store.recordContinuityRejection?.(error);
           let stopReason: "error" | "aborted" = "error";
           if (options?.signal?.aborted) stopReason = "aborted";
+          const errorMessage = stopReason === "aborted" ? "Request aborted"
+            : error instanceof RoutingError || error instanceof ContinuityError ? error.message
+            : "Classifier account routing failed; check /jar accounts";
           return { api: model.api, answers: {}, model: model.id, provider: model.provider,
-            stopReason, errorMessage: "Classifier account routing failed; check /jar accounts", timestamp: this.now() };
+            stopReason, errorMessage, timestamp: this.now() };
         }
       }),
       fetchDeferred: provider.fetchDeferred && ((model, handle, options) => {
@@ -628,14 +663,28 @@ export class AccountRouter {
         return provider.cancelDeferred!(model, handle, options);
       }),
       stream: (model, context, options) => {
-        if (!active()) return provider.stream(model, context, options);
+        if (!active()) return this.nativeStream(provider, model, context, options, false);
         return this.route(provider, model, context, options, false);
       },
       streamSimple: (model, context, options) => {
-        if (!active()) return provider.streamSimple(model, context, options);
+        if (!active()) return this.nativeStream(provider, model, context, options, true);
         return this.route(provider, model, context, options, true);
       }
     };
+  }
+  private nativeStream(provider: Provider, model: Model<Api>, context: TranscriptContext, options: StreamOptions | undefined, simple: boolean): AssistantMessageEventStream {
+    try {
+      const guarded = this.store.continuityOptions(provider.id, options as SimpleStreamOptions, false);
+      this.store.continuity.rejectNative(model, context, guarded);
+      return simple ? provider.streamSimple(model, context, options as SimpleStreamOptions) : provider.stream(model, context, options as ApiStreamOptions<Api>);
+    } catch (error) {
+      if (error instanceof ContinuityError) this.store.recordContinuityRejection?.(error);
+      const output = createAssistantMessageEventStream();
+      const message = failureMessage(model, error, options?.signal);
+      output.push({ type: "error", reason: message.stopReason as "error" | "aborted", error: message });
+      output.end();
+      return output;
+    }
   }
   private route(provider: Provider, model: Model<Api>, context: TranscriptContext, options: StreamOptions = {}, simple: boolean): AssistantMessageEventStream {
     const output = createAssistantMessageEventStream();
@@ -645,10 +694,14 @@ export class AccountRouter {
       let started = false;
       const tried = new Set<string>();
       try {
+        const guarded = this.store.continuityOptions(provider.id, options as SimpleStreamOptions, true);
         while (true) {
           options.signal?.throwIfAborted();
           if ("deferred" in options && options.deferred) throw new RoutingError("Deferred requests require account routing off");
-          const state = await this.select(provider, model, tried, settings, options.signal);
+          const bound = this.store.continuity.binding(provider.id, guarded?.sessionId);
+          if (bound && bound.provider !== provider.id) throw new ContinuityError("Session is bound to another provider; use an explicit fresh handoff");
+          if (bound && tried.size) throw new RoutingError("Bound account is rate limited; wait for reset or start a fresh session");
+          const state = await this.select(provider, model, tried, settings, options.signal, bound?.account);
           tried.add(state.definition.name);
           let response: ProviderResponse | undefined;
           let exposed = false;
@@ -681,13 +734,18 @@ export class AccountRouter {
               output.push(event);
               if (terminal) break;
             }
-          } finally { state.inFlight--; }
-          if (retry) continue;
+          } finally { this.release(state); }
+          if (retry) {
+            // A zero-usage 429 does not grant permission to disclose a transcript to another account.
+            // Account labels are never inferred to be compatible, even if the account pool is eligible.
+            throw new RoutingError("Account rate limited before output; wait for reset or explicitly start a fresh session on another account");
+          }
           if (!terminal) throw new RoutingError("Provider stream ended without a final response; request was not replayed");
           output.end();
           return;
         }
       } catch (error) {
+        if (error instanceof ContinuityError) this.store.recordContinuityRejection?.(error);
         const message = failureMessage(model, error, options.signal);
         output.push({ type: "error", reason: message.stopReason as "error" | "aborted", error: message });
         output.end();

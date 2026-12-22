@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { DelegateRegistry } from "../src/delegate.ts";
 import { loadVisualSettings } from "../src/settings.ts";
 import piJar from "../extensions/index.ts";
+import { literalToolPaths } from "../src/tool-paths.ts";
 
 const theme = { fg: (_color: string, value: string) => value };
 const initialAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -65,8 +66,14 @@ test("worktree child guard checks normalized paths, git control files, and defau
       }
     };
     assert.equal(await call("write", { path: "safe.txt" }), undefined);
-    for (const path of ["@../outside.txt", "@.git", ".git/config", "nested/.git/config", "@nested/.git/config"]) {
+    for (const path of ["../outside.txt", ".git/config", "nested/.git/config", "@nested/.git/config"]) {
       assert.equal((await call("write", { path }))?.block, true, path);
+    }
+    // Pi 1.11+ keeps a leading @, so these name literal entries inside the workspace.
+    for (const path of ["@../outside.txt", "@.git"]) {
+      const verdict = await call("write", { path });
+      if (literalToolPaths) assert.equal(verdict, undefined, path);
+      else assert.equal(verdict?.block, true, path);
     }
     assert.equal((await call("ls", {}, root))?.block, true, "omitted path uses guarded cwd");
     assert.equal((await call("bash", { command: "git status" }))?.block, true);
