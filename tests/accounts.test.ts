@@ -1537,3 +1537,32 @@ test("handoff is explicit and opens a blank native session without passing a par
   await accounts.command("handoff openai b",ctx as never);
   assert.equal(launches,1); assert.equal((policy as AccountRoutingSettings).pinned?.openai,"b");
 });
+
+test("invalidated native account runtime drains in-flight dispatch before optional disposal", async t => {
+  const f = fixture(t);
+  const original = f.store.models.bind(f.store);
+  const disposed: string[] = [];
+  f.store.models = async (account, provider) => {
+    const runtime = await original(account,provider);
+    const disposable = runtime as typeof runtime & {dispose?: () => void | Promise<void>};
+    const native = disposable.dispose?.bind(disposable);
+    disposable.dispose = async () => { disposed.push(account.name); await native?.(); };
+    return runtime;
+  };
+  let release!: () => void, sent!: () => void;
+  const gate = new Promise<void>(resolve => { release=resolve; });
+  const dispatched = new Promise<void>(resolve => { sent=resolve; });
+  const provider: Provider = {...f.provider, streamSimple:(m,c,o)=>f.provider.streamSimple(m,c,{...o,onResponse:async(value,model)=>{
+    sent(); await gate; await o?.onResponse?.(value,model);
+  }})};
+  const pending = f.router.wrap(provider).streamSimple(model,context).result();
+  await dispatched;
+  f.router.invalidate("a");
+  assert.deepEqual(disposed,[]);
+  release();
+  await pending;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(disposed,["a"]);
+  f.router.invalidate("a");
+  assert.deepEqual(disposed,["a"]);
+});

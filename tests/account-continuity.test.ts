@@ -74,6 +74,9 @@ test("native runtime dispatch binds the session and never forwards history to a 
           stream.push({type:"error",reason:"error",error:{...msg,provider:m.provider,api:m.api,model:m.id,content:[],stopReason:"error",usage:{...usage,totalTokens:0}}});
         } else {
           const response:AssistantMessage = {...msg,provider:m.provider,api:m.api,model:m.id,timestamp:++seq,usage,stopReason:"stop"};
+          // Synthetic provider observation: older Pi may not emit this itself, but the ledger must
+          // count only the native diagnostic shape when it is present, without retaining item IDs.
+          Object.assign(response,{diagnostics:[{type:"openai_input_transformations",timestamp:seq,details:{transformations:[{type:"reasoning",id:"same-opaque-item",action:"removed",reason:"organization_mismatch"}]}}]});
           stream.push({type:"start",partial:response});stream.push({type:"done",reason:"stop",message:response});
         }
         stream.end();
@@ -108,5 +111,8 @@ test("native runtime dispatch binds the session and never forwards history to a 
   const off = new AccountRouter(store,()=>({mode:"off",accounts:[]}));
   assert.equal((await off.wrap(provider).streamSimple(m,ctx([first]),{sessionId:"one"}).result()).stopReason,"error");
   assert.equal(dispatched.length,5);
-  assert.match(store.usageReport().join("\n"),/cache read/);
+  const report = store.usageReport().join("\n");
+  assert.match(report,/cache read/);
+  assert.match(report,/organization mismatch 3/); // repeated observation, not unique item count
+  assert.doesNotMatch(report,/same-opaque-item|first|second/);
 });

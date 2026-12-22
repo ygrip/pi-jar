@@ -33,6 +33,7 @@ interface AccountState {
   health: AccountHealth;
   pending?: Promise<void>;
   invalidated?: boolean;
+  disposing?: boolean;
   nextCheck: number;
   /** Sanitized result of the last usage lookup; read by the explicit refresh report. */
   quotaOutcome?: QuotaOutcome;
@@ -134,7 +135,7 @@ export class AccountRouter {
     }
     let state = this.states.get(account.name);
     if (state && !this.sameIdentity(state, account, health)) {
-      state.invalidated = true;
+      this.retire(state);
       this.states.delete(account.name);
       this.dropLastUsed(account.name);
       state = undefined;
@@ -145,6 +146,23 @@ export class AccountRouter {
     }
     state.health = health;
     return state;
+  }
+  /** Pi 1.11 exposes native runtime disposal; older supported runtimes do not.
+   * Retire only once after active provider calls have drained. Native disposal
+   * fences pending refresh/persistence; existing generation guards remain authoritative.
+   */
+  private retire(state: AccountState): void {
+    state.invalidated = true;
+    if (state.inFlight || state.disposing) return;
+    state.disposing = true;
+    void state.models.then(runtime => {
+      const disposable = runtime as typeof runtime & { dispose?: () => void | Promise<void> };
+      return disposable.dispose?.();
+    }).catch(() => { /* retired runtime must not fail a later account request */ });
+  }
+  private release(state: AccountState): void {
+    state.inFlight--;
+    if (state.invalidated) this.retire(state);
   }
   private sameIdentity(state: AccountState, account: AccountDefinition, health: AccountHealth): boolean {
     const known = state.definition;
@@ -504,7 +522,7 @@ export class AccountRouter {
   invalidate(name: string): void {
     const state = this.states.get(name);
     if (state) {
-      state.invalidated = true;
+      this.retire(state);
       if (this.sticky.get(state.definition.provider) === name) {
         this.onRoute?.(name, state.definition.provider, {});
       }
@@ -602,7 +620,7 @@ export class AccountRouter {
           try { return await (await state.models).generateImages(model, context, {
             ...this.cleanOptions(options), onResponse: this.observeResponse(state, options?.onResponse)
           }); }
-          finally { state.inFlight--; }
+          finally { this.release(state); }
         } catch {
           let stopReason: "error" | "aborted" = "error";
           if (options?.signal?.aborted) stopReason = "aborted";
@@ -620,7 +638,7 @@ export class AccountRouter {
           try { return await (await state.models).classify(model, context, {
             ...this.cleanOptions(options), onResponse: this.observeResponse(state, options?.onResponse)
           }); }
-          finally { state.inFlight--; }
+          finally { this.release(state); }
         } catch {
           let stopReason: "error" | "aborted" = "error";
           if (options?.signal?.aborted) stopReason = "aborted";
@@ -707,7 +725,7 @@ export class AccountRouter {
               output.push(event);
               if (terminal) break;
             }
-          } finally { state.inFlight--; }
+          } finally { this.release(state); }
           if (retry) {
             // A zero-usage 429 does not grant permission to disclose a transcript to another account.
             // Account labels are never inferred to be compatible, even if the account pool is eligible.

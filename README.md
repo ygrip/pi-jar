@@ -2,7 +2,7 @@
 
 A warm, role-aware TUI and workflow extension for [Pi](https://github.com/earendil-works/pi). pi-jar turns the terminal into a more expressive agent workspace with a living pixel-fire welcome, an adaptive composer, switchable **profiles**, first-class **plan**, **goal** and **role** workflows, tracked tasks, reviewable changes, background shells and parallel subagents.
 
-> Requires Pi **1.5.0+** (`@earendil-works/*` 1.x). Native provider/credential APIs handle account routing and locked OAuth refresh; Pi 1.5 remains supported; Pi 1.8 adds native advisor/commit usage records and custom session-directory discovery.
+> Requires Pi **1.5.0+** (`@earendil-works/*` 1.x). Native provider/credential APIs handle account routing and locked OAuth refresh; Pi 1.5 remains the minimum; Pi 1.8 adds native advisor/commit usage records and custom session-directory discovery. The explicit compatibility matrix includes Pi 1.5, 1.8 and 1.11; Pi 1.11 additionally exposes provider-reported OpenAI reasoning removal diagnostics where supported.
 
 ## Why Pi-Jar?
 
