@@ -75,35 +75,64 @@ export async function openAccountManager(ctx: ExtensionContext, accounts: Accoun
     loginCompleted = true;
   };
 
+  const guardWritablePolicy = (): boolean => {
+    if (!accounts.isReadOnlyPolicy?.()) return true;
+    ctx.ui.notify(accounts.readOnlyPolicyReason?.() ?? "Account routing policy is inherited and read-only in this worker", "warning");
+    return false;
+  };
+  const applySwitch = async (providerId: string, name: string | undefined): Promise<void> => {
+    if (typeof accounts.switchAccount === "function") await accounts.switchAccount(providerId, name, ctx);
+    else accounts.pin(providerId, name, ctx);
+  };
+
   const switchAccount = async (providerId?: string): Promise<void> => {
+    if (!guardWritablePolicy()) return;
     const id = providerId ?? await chooseProvider(undefined, true);
     if (!id) return;
     const members = definitions().filter(account => account.provider === id);
     if (!members.length) return;
-    const selected = accounts.policy().pinned?.[id];
-    const allow = accounts.policy().accounts;
+    const currentPolicy = accounts.policy();
+    const selected = currentPolicy.pinned?.[id];
+    const bound = accounts.sessionBinding?.(id);
+    const allow = currentPolicy.accounts;
+    const statuses = accounts.router.status();
+    const autoLabel = currentPolicy.mode === "off"
+      ? "Native Pi auth (routing off)"
+      : `Automatic (${currentPolicy.mode} for new sessions)${selected ? "" : " · default"}`;
     const choices = [
-      `Automatic (${accounts.policy().mode})${selected ? "" : " · active"}`,
-      ...members.map(account => `${account.name}${selected === account.name ? " · pinned" : ""}${allow.length && !allow.includes(account.name) ? " · excluded by profile" : ""}`)
+      autoLabel,
+      ...members.map(account => {
+        const status = statuses.find(item => item.name === account.name);
+        const tags = [
+          bound?.account === account.name ? "session bound" : "",
+          selected === account.name ? "default pin" : "",
+          allow.length && !allow.includes(account.name) ? "excluded by profile" : "",
+          status?.quotaState === "health-error" ? "health error" : ""
+        ].filter(Boolean).join(" · ");
+        return `${account.name}${tags ? " · " + tags : ""}`;
+      })
     ];
     const pinnedIndex = members.findIndex(account => account.name === selected);
-    const choice = await promptChoice(ctx, `Switch account · ${id}`,
-      "Only this provider changes. Automatic mode preserves same-provider 429 failover; pinning intentionally disables account failover.", choices,
-      pinnedIndex + 1);
+    const subtitle = bound
+      ? `Current session is bound to ${id}/${bound.account}. Choosing another account opens a safe transition (stay, portable history, or fresh session). No automatic 429 failover.`
+      : `Only ${id} changes. Automatic (${currentPolicy.mode}) applies to new sessions; active sessions keep their bound account and do not fail over on 429.`;
+    const choice = await promptChoice(ctx, `Switch account · ${id}`, subtitle, choices, pinnedIndex + 1);
     if (choice === undefined) return;
-    accounts.pin(id, choice === 0 ? undefined : members[choice - 1]!.name, ctx);
+    await applySwitch(id, choice === 0 ? undefined : members[choice - 1]!.name);
   };
 
   const routingPolicy = async (): Promise<void> => {
+    if (!guardWritablePolicy()) return;
     const modes = [...ACCOUNT_ROUTING_MODES];
     const choice = await promptChoice(ctx, "Routing policy",
-      "Sticky keeps prompt-cache affinity; round-robin rotates; quota-first uses known remaining quota. Off restores Pi authentication.",
+      "Initial selection for new sessions: sticky keeps last used; round-robin rotates; quota-first picks most remaining. Active sessions keep their bound account and do not fail over on 429. Off uses native Pi auth.",
       modes.map(mode => mode === accounts.policy().mode ? `${mode} · current` : mode),
       Math.max(0, modes.indexOf(accounts.policy().mode)));
     if (choice !== undefined) await accounts.routing(modes[choice]!, ctx);
   };
 
   const allowlist = async (): Promise<void> => {
+    if (!guardWritablePolicy()) return;
     while (true) {
       const all = definitions();
       if (!all.length) return;
@@ -134,13 +163,19 @@ export async function openAccountManager(ctx: ExtensionContext, accounts: Accoun
     const id = providerId ?? await chooseProvider(undefined, true);
     if (!id) return;
     const members = definitions().filter(account => account.provider === id);
+    const statuses = accounts.router.status();
     const summaries = members.map(account => {
-      const health = accounts.store.health(account.name);
-      const status = accounts.router.status().find(item => item.name === account.name);
+      const status = statuses.find(item => item.name === account.name);
+      const read = typeof accounts.store.readHealth === "function"
+        ? accounts.store.readHealth(account.name)
+        : (() => { try { return { ok: true as const, health: accounts.store.health(account.name) }; } catch { return { ok: false as const, error: "health cache unreadable" }; } })();
+      if (!read.ok) return `${account.name} · health error (${read.error}; run /jar accounts repair ${account.name})`;
+      const health = read.health;
       const windowLabel = (label: string, window: { used: number; resetsAt?: number } | undefined) =>
-        window ? `${label}: ${Math.max(0, Math.round(100 - window.used))}% left${window.resetsAt ? " · reset " + new Date(window.resetsAt).toLocaleString() : ""}` : `${label}: unknown`;
+        window ? `${label}: ${Math.max(0, Math.round(100 - window.used))}% left${window.resetsAt ? " · reset " + new Date(window.resetsAt).toLocaleString() : " · reset unknown"}` : `${label}: unknown`;
       const cooldown = (status?.blockedUntil ?? 0) > Date.now() ? " · cooldown " + new Date(status!.blockedUntil!).toLocaleString() : "";
-      return `${account.name} · ${windowLabel("5h", health.quota?.fiveHour)} · ${windowLabel("week", health.quota?.week)}${cooldown}${status?.warning ? " · warning" : ""}`;
+      const staleTag = status?.quotaState === "stale-exhausted" ? " · STALE EXHAUSTED" : status?.quotaStale ? " · stale" : "";
+      return `${account.name} · ${windowLabel("5h", health.quota?.fiveHour)} · ${windowLabel("week", health.quota?.week)}${staleTag}${cooldown}${status?.warning ? " · warning" : ""}`;
     });
     const refreshIndex = summaries.length;
     const choice = await promptChoice(ctx, `Quota & limits · ${id}`,
@@ -157,6 +192,9 @@ export async function openAccountManager(ctx: ExtensionContext, accounts: Accoun
     let email = "email unavailable";
     try { email = accounts.store.email?.(account) ?? email; }
     catch { email = "email unavailable"; }
+    const status = accounts.router.status().find(item => item.name === account.name);
+    const hasHealthError = status?.quotaState === "health-error";
+    const bound = accounts.sessionBinding?.(account.provider);
     if (!ctx.modelRegistry.getProvider(account.provider)) {
       if (account.source === "native") {
         ctx.ui.notify("Pi's native account is linked but the provider is unavailable. The primary credential is never removed by Pi Jar.", "warning");
@@ -168,33 +206,53 @@ export async function openAccountManager(ctx: ExtensionContext, accounts: Accoun
       if (confirmation === 1) await accounts.remove(account.name, ctx);
       return;
     }
+    const switchLabel = bound && bound.account !== account.name
+      ? `Switch session / pin to ${account.name}…`
+      : "Make active for this provider (pin)";
     if (account.source === "native") {
-      const choices = ["Make active for this provider (pin)", "Reconnect / renew native Pi login", "View quota & cooldown", "Back"];
+      const choices = [
+        switchLabel,
+        "Reconnect / renew native Pi login",
+        ...(hasHealthError ? ["Repair corrupt health cache"] : []),
+        "View quota & cooldown",
+        "Back"
+      ];
       const choice = await promptChoice(ctx, `${account.provider} / ${account.name} · linked Pi login`,
         `${email} · Uses Pi's primary OAuth credentials and refresh lock. Sign out with native Pi /logout; Pi Jar cannot delete this credential.`, choices);
-      if (choice === 0) accounts.pin(account.provider, account.name, ctx);
+      if (choice === 0) await applySwitch(account.provider, account.name);
       else if (choice === 1) await signIn(account.provider, account.name);
-      else if (choice === 2) await showLimits(account.provider);
+      else if (hasHealthError && choice === 2) accounts.repairHealth?.(account.name, ctx);
+      else if (choice === (hasHealthError ? 3 : 2)) await showLimits(account.provider);
       return;
     }
     const choices = [
-      "Make active for this provider (pin)",
+      switchLabel,
       ...(account.auth === "oauth" ? ["Reconnect / renew Pi OAuth login", "Sign out (keep label)"] : []),
+      ...(hasHealthError ? ["Repair corrupt health cache"] : []),
       "View quota & cooldown",
       "Remove local account credentials…",
       "Back"
     ];
+    const roleTags = [
+      bound?.account === account.name ? "Session bound" : "",
+      accounts.policy().pinned?.[account.provider] === account.name ? "Default pin" : "Automatic default",
+      hasHealthError ? "Health cache error" : ""
+    ].filter(Boolean).join(" · ");
     const choice = await promptChoice(ctx, `${account.provider} / ${account.name}`,
-      `${email} · ${account.auth === "oauth" ? "Pi native OAuth" : "Environment: " + account.env} · ${accounts.policy().pinned?.[account.provider] === account.name ? "Pinned" : "Automatic routing"}`,
+      `${email} · ${account.auth === "oauth" ? "Pi native OAuth" : "Environment: " + account.env} · ${roleTags}`,
       choices);
     if (choice === undefined || choice === choices.length - 1) return;
-    if (choice === 0) return accounts.pin(account.provider, account.name, ctx);
-    const offset = account.auth === "oauth" ? 2 : 0;
+    if (choice === 0) { await applySwitch(account.provider, account.name); return; }
+    let offset = account.auth === "oauth" ? 2 : 0;
     if (account.auth === "oauth" && choice === 1) { await signIn(account.provider, account.name); return; }
     if (account.auth === "oauth" && choice === 2) {
       const confirm = await promptChoice(ctx, "Sign out?", `Remove ${account.name}'s local OAuth credential but keep the account label for future login?`, ["Keep signed in", "Sign out locally"]);
       if (confirm === 1) await accounts.logout(account.name, ctx);
       return;
+    }
+    if (hasHealthError) {
+      offset++;
+      if (choice === offset) { accounts.repairHealth?.(account.name, ctx); return; }
     }
     if (choice === offset + 1) { await showLimits(account.provider); return; }
     if (choice === offset + 2) {
@@ -223,7 +281,7 @@ export async function openAccountManager(ctx: ExtensionContext, accounts: Accoun
       else if (action.kind === "account") {
         const account = definitions().find(item => item.provider === action.provider && item.name === action.name);
         if (account) await manageAccount(account);
-      } else if (action.kind === "auto") accounts.pin(action.provider, undefined, ctx);
+      } else if (action.kind === "auto") await applySwitch(action.provider, undefined);
       if (loginCompleted) return;
     } catch (error) { notifyError(error); }
   }

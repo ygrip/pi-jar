@@ -5,6 +5,7 @@ import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream, type Provider, type Model, type Api, type TranscriptContext, type SimpleStreamOptions, type AssistantMessageEventStream, type Usage } from "@earendil-works/pi-ai";
 import { AccountContinuity, ContinuityError } from "./account-continuity.ts";
 import { validAccountName, validProviderId } from "./account-settings.ts";
+import { validResetTime, type Quota, type QuotaWindow } from "./quota.ts";
 
 type AssistantMessageWithDiagnostics = { diagnostics?: Array<{ type?: string; details?: { transformations?: Array<{ action?: unknown; reason?: unknown }> } }> };
 
@@ -18,7 +19,8 @@ export interface AccountDefinition {
   /** Reuse Pi's primary auth.json and refresh lock; never duplicate its OAuth tokens. */
   source?: "native";
 }
-export interface AccountHealth { blockedUntil?: number; quota?: import("./quota.ts").Quota; checkedAt?: number; credentialGeneration?: string }
+export interface AccountHealth { blockedUntil?: number; quota?: Quota; checkedAt?: number; credentialGeneration?: string }
+export type HealthReadResult = { ok: true; health: AccountHealth } | { ok: false; error: string };
 const ENV_NAME = /^[A-Z_][A-Z0-9_]{0,127}$/;
 /** Health updates hold the lock for one small read and write; anything older crashed mid-update. */
 const HEALTH_LOCK_STALE_MS = 10_000;
@@ -429,14 +431,106 @@ export class AccountStore {
     } else models.registerNativeProvider({ ...wrapped, auth: { oauth: provider.auth.oauth } });
     return models;
   }
+  private parseHealth(raw: unknown): AccountHealth {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Invalid account health cache");
+    const data = raw as Record<string, unknown>;
+    const health: AccountHealth = {};
+    if (data.blockedUntil !== undefined) {
+      if (typeof data.blockedUntil !== "number" || !Number.isFinite(data.blockedUntil) || data.blockedUntil < 0) {
+        throw new Error("Invalid account health cache");
+      }
+      health.blockedUntil = data.blockedUntil;
+    }
+    if (data.checkedAt !== undefined) {
+      if (typeof data.checkedAt !== "number" || !Number.isFinite(data.checkedAt) || data.checkedAt < 0) {
+        throw new Error("Invalid account health cache");
+      }
+      health.checkedAt = data.checkedAt;
+    }
+    if (data.credentialGeneration !== undefined) {
+      if (typeof data.credentialGeneration !== "string" || !data.credentialGeneration.trim()) {
+        throw new Error("Invalid account health cache");
+      }
+      health.credentialGeneration = data.credentialGeneration;
+    }
+    if (data.quota !== undefined) {
+      if (!data.quota || typeof data.quota !== "object" || Array.isArray(data.quota)) {
+        throw new Error("Invalid account health cache");
+      }
+      const rawQuota = data.quota as Record<string, unknown>;
+      const parseWindow = (entry: unknown): QuotaWindow | undefined => {
+        if (entry === undefined) return undefined;
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error("Invalid account health cache");
+        const item = entry as Record<string, unknown>;
+        if (typeof item.used !== "number" || !Number.isFinite(item.used) || item.used < 0) {
+          throw new Error("Invalid account health cache");
+        }
+        const resetsAt = validResetTime(item.resetsAt);
+        return { used: item.used, ...(resetsAt !== undefined ? { resetsAt } : {}) };
+      };
+      const fiveHour = parseWindow(rawQuota.fiveHour);
+      const week = parseWindow(rawQuota.week);
+      if (fiveHour || week) health.quota = { ...(fiveHour ? { fiveHour } : {}), ...(week ? { week } : {}) };
+    }
+    return health;
+  }
   health(name: string): AccountHealth {
     const path = join(this.directory(name), "health.json");
     try {
       privatePath(this.root, true); privatePath(this.directory(name), true); privatePath(path, false);
-      const raw = JSON.parse(readFileSync(path, "utf8")) as AccountHealth;
-      if (!raw || typeof raw !== "object") throw new Error("Invalid account health cache");
-      return raw;
+      return this.parseHealth(JSON.parse(readFileSync(path, "utf8")));
     } catch (error) { if (missing(error)) return {}; throw error; }
+  }
+  /** Per-account isolated health read; returns a sanitized error instead of throwing across the pool. */
+  readHealth(name: string): HealthReadResult {
+    try { return { ok: true, health: this.health(name) }; }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      const message = error instanceof Error ? error.message : "";
+      if (message.includes("not links") || message.includes("private")) {
+        return { ok: false, error: "health cache has unsafe permissions or symlink" };
+      }
+      if (code === "EACCES" || code === "EPERM" || code === "EISDIR") {
+        return { ok: false, error: "health cache is inaccessible" };
+      }
+      if (error instanceof SyntaxError || message.includes("Invalid account health cache")) {
+        return { ok: false, error: "health cache is corrupt or malformed" };
+      }
+      return { ok: false, error: "health cache is unreadable" };
+    }
+  }
+  /**
+   * Locked, validated health recovery for one account. Preserves valid health (including active
+   * cooldowns) and refuses unsafe symlinks/permissions. Never touches auth.json, account.json or
+   * continuity files; rotates credentialGeneration when replacing corrupt health so stale probes
+   * and cached runtimes are fenced out.
+   */
+  repairHealth(name: string): AccountHealth {
+    const account = this.list().find(item => item.name === name);
+    if (!account) throw new Error("Unknown account: " + name);
+    privatePath(this.root, true); privatePath(this.directory(name), true);
+    const release = this.lockHealth(name);
+    try {
+      const path = join(this.directory(name), "health.json");
+      try { privatePath(path, false); }
+      catch (error) { if (!missing(error)) throw error; }
+      try {
+        const existing = this.health(name);
+        if (existing.credentialGeneration) return existing;
+        const upgraded: AccountHealth = { ...existing, credentialGeneration: randomUUID() };
+        this.writeHealth(name, upgraded);
+        return upgraded;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "";
+        const code = (error as NodeJS.ErrnoException)?.code;
+        if (message.includes("not links") || message.includes("private") || code === "EACCES" || code === "EPERM") {
+          throw error;
+        }
+        const repaired: AccountHealth = { credentialGeneration: randomUUID() };
+        this.writeHealth(name, repaired);
+        return repaired;
+      }
+    } finally { release(); }
   }
   /**
    * Read, change and write `health.json` under a per-account lock file, so concurrent Pi

@@ -1,11 +1,16 @@
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
-import { existsSync, linkSync, mkdirSync, lstatSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AssistantMessage, Model, Api, TranscriptContext, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import type { AccountDefinition } from "./account-store.ts";
 
-interface Binding { version: 1; provider: string; account: string; identity: string }
+export interface Binding { version: 1; provider: string; account: string; identity: string; revision?: number }
 export class ContinuityError extends Error {}
+const BINDING_LOCK_STALE_MS = 10_000;
+const BINDING_LOCK_TIMEOUT_MS = 2_000;
+const BINDING_LOCK_RETRY_MS = 5;
+const bindingLockWait = new Int32Array(new SharedArrayBuffer(4));
+
 function missing(e: unknown) { return (e as NodeJS.ErrnoException)?.code === "ENOENT"; }
 function privatePath(path: string, dir: boolean) {
   const s = lstatSync(path);
@@ -29,6 +34,18 @@ function create(path: string, value: string): string {
     if (actual === undefined) throw new ContinuityError("Account continuity record unavailable");
     return actual;
   } finally { unlinkSync(tmp); }
+}
+/** Atomic replacement used only under the per-binding lock during an explicit CAS transition. */
+function replace(path: string, value: string): void {
+  try { privatePath(path, false); } catch (e) { if (!missing(e)) throw e; }
+  const tmp = path + "." + randomUUID() + ".tmp";
+  try {
+    writeFileSync(tmp, value, { flag: "wx", mode: 0o600 });
+    renameSync(tmp, path);
+  } catch (e) {
+    try { unlinkSync(tmp); } catch (cleanup) { if (!missing(cleanup)) throw cleanup; }
+    throw e;
+  }
 }
 function claims(key: string): Record<string, unknown> | undefined {
   try {
@@ -101,10 +118,39 @@ export class AccountContinuity {
   private hash(value: unknown) { return createHmac("sha256", this.init()).update(JSON.stringify(value)).digest("hex"); }
   private path(kind: string, value: unknown) { return join(this.root, kind + "-" + this.hash(value)); }
   private bindingPath(provider: string, session: string) { return this.path("session-provider", [session, provider]); }
+  private withBindingLock<T>(provider: string, session: string, work: () => T): T {
+    this.init();
+    const lockPath = this.path("lock-session-provider", [session, provider]);
+    const deadline = Date.now() + BINDING_LOCK_TIMEOUT_MS;
+    while (true) {
+      try {
+        closeSync(openSync(lockPath, "wx", 0o600));
+        break;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      }
+      try {
+        if (Date.now() - statSync(lockPath).mtimeMs >= BINDING_LOCK_STALE_MS) {
+          try { unlinkSync(lockPath); } catch (e) { if (!missing(e)) throw e; }
+        }
+      } catch (e) { if (!missing(e)) throw e; }
+      if (Date.now() > deadline) throw new ContinuityError("Session continuity binding is locked by another process");
+      Atomics.wait(bindingLockWait, 0, 0, BINDING_LOCK_RETRY_MS);
+    }
+    try { return work(); }
+    finally {
+      try { unlinkSync(lockPath); } catch (e) { if (!missing(e)) throw e; }
+    }
+  }
   private readBinding(raw: string | undefined): Binding | undefined {
     if (raw === undefined) return undefined;
-    const value = JSON.parse(raw) as Binding;
-    if (value.version !== 1 || typeof value.provider !== "string" || typeof value.account !== "string" || !/^[a-f0-9]{64}$/.test(value.identity))
+    let value: Binding;
+    try { value = JSON.parse(raw) as Binding; }
+    catch { throw new ContinuityError("Invalid session binding"); }
+    if (!value || typeof value !== "object" || Array.isArray(value)
+      || value.version !== 1 || typeof value.provider !== "string" || typeof value.account !== "string"
+      || !/^[a-f0-9]{64}$/.test(value.identity)
+      || (value.revision !== undefined && (typeof value.revision !== "number" || !Number.isInteger(value.revision) || value.revision < 0)))
       throw new ContinuityError("Invalid session binding");
     return value;
   }
@@ -119,6 +165,33 @@ export class AccountContinuity {
     // v1 used a single session-wide record. Retain its affinity only for its own provider.
     const legacy = this.legacyBinding(session);
     return legacy?.provider === provider ? legacy : undefined;
+  }
+  /**
+   * Explicitly transition an existing session's provider binding to another account under a
+   * cross-process lock and compare-and-swap (CAS) revision fence. Never deletes continuity records
+   * or replays foreign provider state: the pending identity marker ensures prior messages from
+   * the former account are stripped to portable text and tool exchanges on the next dispatch.
+   */
+  transition(provider: string, session: string, fromAccount: string, toAccount: string, expectedRevision?: number): Binding {
+    if (!provider || !session || !fromAccount || !toAccount) {
+      throw new ContinuityError("Session transition requires provider, session, source and target accounts");
+    }
+    return this.withBindingLock(provider, session, () => {
+      const current = this.binding(provider, session);
+      if (!current) throw new ContinuityError("Session has no existing binding to transition");
+      if (current.provider !== provider) throw new ContinuityError("Invalid provider session binding");
+      const currentRevision = current.revision ?? 0;
+      if (current.account !== fromAccount || (expectedRevision !== undefined && currentRevision !== expectedRevision)) {
+        throw new ContinuityError("Session account binding changed concurrently; transition aborted");
+      }
+      if (toAccount === fromAccount) return current;
+      const nextRevision = currentRevision + 1;
+      const pendingIdentity = this.hash(["pending-transition", provider, session, toAccount, nextRevision]);
+      const next: Binding = { version: 1, provider, account: toAccount, identity: pendingIdentity, revision: nextRevision };
+      replace(this.bindingPath(provider, session), JSON.stringify(next));
+      create(this.path("routed-session", session), "1");
+      return next;
+    });
   }
   /** Use only the credential provided to the original provider after native ModelRuntime auth resolution.
    * Claims are not proof that different labels share an organization; label, generation, endpoint and
@@ -153,16 +226,18 @@ export class AccountContinuity {
     if (!options?.apiKey && !requireIdentity) return undefined;
     const identity = this.identity(account, generation, model, options);
     if (session) {
-      const old = this.binding(model.provider, session);
-      if (old && old.account !== account.name)
-        throw new ContinuityError("Session is bound to a different account; explicitly select a fresh account session");
-      const record = JSON.stringify(old ?? { version: 1, provider: model.provider, account: account.name, identity });
-      const actual = this.readBinding(create(this.bindingPath(model.provider, session), record));
-      create(this.path("routed-session", session), "1");
-      // Account selection stays pinned; an OAuth/key/endpoint change may continue with portable
-      // history, but never with replay state from the former credential.
-      if (actual?.provider !== model.provider || actual.account !== account.name)
-        throw new ContinuityError("Session is bound to a different account; explicitly select a fresh account session");
+      this.withBindingLock(model.provider, session, () => {
+        const old = this.binding(model.provider, session);
+        if (old && old.account !== account.name)
+          throw new ContinuityError("Session is bound to a different account; explicitly select a fresh account session or transition while idle");
+        const record = JSON.stringify(old ?? { version: 1, provider: model.provider, account: account.name, identity, revision: 0 });
+        const actual = this.readBinding(create(this.bindingPath(model.provider, session), record));
+        create(this.path("routed-session", session), "1");
+        // Account selection stays pinned; an OAuth/key/endpoint change may continue with portable
+        // history, but never with replay state from the former credential.
+        if (actual?.provider !== model.provider || actual.account !== account.name)
+          throw new ContinuityError("Session is bound to a different account; explicitly select a fresh account session or transition while idle");
+      });
     }
     return identity;
   }

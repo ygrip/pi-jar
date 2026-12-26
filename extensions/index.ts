@@ -25,8 +25,9 @@ import { ProfileStore, PROFILE_FILE, PROFILE_ENTRY, conversationStarted, pinnedP
 import { openJarSettings, type PiPreferences } from "../src/settings-ui.ts";
 import { openProfiles, type ProfileAction } from "../src/profile-ui.ts";
 import { pickSession } from "../src/session-ui.ts";
-import { fetchQuota, publishedQuota, publishedQuotaExpiry, QuotaCache, QUOTA_TTL_MS, type QuotaProvider } from "../src/quota.ts";
+import { activeQuota, fetchQuota, isQuotaFresh, publishedQuota, publishedQuotaExpiry, QuotaCache, QUOTA_TTL_MS, type QuotaProvider } from "../src/quota.ts";
 import { Accounts, inheritedAccountRouting } from "../src/accounts.ts";
+import { isUnsafeRouting } from "../src/account-settings.ts";
 import { openAccountManager } from "../src/account-ui.ts";
 import { ModelRoleManager } from "../src/model-roles.ts";
 import { jarCommit } from "../src/commit.ts";
@@ -117,8 +118,22 @@ export default function piJar(pi: ExtensionAPI): void {
   let demo = false;
   let visualSettings = defaultVisualSettings();
   const inheritedRouting = inheritedAccountRouting();
-  const accounts = new Accounts(pi, () => inheritedRouting ?? visualSettings.accountRouting,
-    (accountRouting, ctx) => applyVisualSettings({ ...visualSettings, accountRouting }, ctx));
+  const inheritedRoutingReason = inheritedRouting
+    ? (isUnsafeRouting(inheritedRouting)
+      ? `Inherited account routing policy is malformed (${inheritedRouting.invalid}) and locked read-only in this worker`
+      : "Account routing policy is inherited from the parent session and is read-only in this worker")
+    : undefined;
+  const accounts = new Accounts(
+    pi,
+    () => inheritedRouting ?? visualSettings.accountRouting,
+    (accountRouting, ctx) => {
+      if (inheritedRouting !== undefined) throw new Error(inheritedRoutingReason);
+      applyVisualSettings({ ...visualSettings, accountRouting }, ctx);
+    },
+    undefined,
+    undefined,
+    { readOnly: inheritedRouting !== undefined, readOnlyReason: inheritedRoutingReason }
+  );
   let profileStore: ProfileStore | undefined;
   let animations = visualSettings.animations;
   let enabled = visualSettings.ui;
@@ -390,16 +405,28 @@ export default function piJar(pi: ExtensionAPI): void {
     routed: (ctx) => accounts.routesProvider(ctx.model?.provider),
     quota: (ctx) => quotaFor(ctx, welcomeStatuses(), Date.now()),
     accountQuotas: (ctx) => {
+      const now = Date.now();
       const statuses = new Map(accounts.router.status().map(status => [status.name, status]));
       return accounts.store.list().map(account => {
-        const health = accounts.store.health(account.name);
+        const read = accounts.store.readHealth(account.name);
         let email: string | undefined;
         try { email = accounts.store.email(account); }
         catch { email = undefined; }
-        let quota = health.quota;
-        let stale = !health.checkedAt || health.checkedAt + QUOTA_TTL_MS <= Date.now();
+        if (!read.ok) {
+          return {
+            name: account.name,
+            provider: account.provider,
+            email,
+            quota: undefined,
+            stale: true,
+            failure: `${read.error} (run /jar accounts repair ${account.name})`
+          };
+        }
+        const health = read.health;
+        let quota = activeQuota(health.quota, now, health.checkedAt) ?? health.quota;
+        let stale = !isQuotaFresh(health.checkedAt, now);
         if (account.source === "native" && account.provider === ctx.model?.provider && !accounts.routesProvider(account.provider)) {
-          const nativeQuota = quotaCache?.get(account.provider, welcomeStatuses(), Date.now());
+          const nativeQuota = quotaCache?.get(account.provider, welcomeStatuses(), now);
           if (nativeQuota) { quota = nativeQuota; stale = false; }
         }
         return {
@@ -811,8 +838,12 @@ export default function piJar(pi: ExtensionAPI): void {
       ctx.ui.notify(`Accent ${next.accent} is not loaded`, "warning");
       return;
     }
-    const routingChanged = JSON.stringify(next.accountRouting) !== JSON.stringify(visualSettings.accountRouting);
-    visualSettings = next;
+    const effectiveNext = inheritedRouting !== undefined
+      ? { ...next, accountRouting: visualSettings.accountRouting }
+      : next;
+    const routingChanged = inheritedRouting === undefined
+      && JSON.stringify(effectiveNext.accountRouting) !== JSON.stringify(visualSettings.accountRouting);
+    visualSettings = effectiveNext;
     // Same activation as /jar routing: install or restore providers, then refresh model availability.
     if (routingChanged) {
       stopQuotaRefreshTimer();
@@ -820,20 +851,20 @@ export default function piJar(pi: ExtensionAPI): void {
         ctx.ui.notify(`Account routing: ${error instanceof Error ? error.message : String(error)}`, "error");
       });
     }
-    setIconSet(next.icons);
-    enabled = next.ui;
-    animations = next.animations;
-    if (footerSettings.quota && !next.footer.quota) { stopQuotaRefreshTimer(); quotaCache?.stop(); }
-    footerSettings = next.footer;
+    setIconSet(effectiveNext.icons);
+    enabled = effectiveNext.ui;
+    animations = effectiveNext.animations;
+    if (footerSettings.quota && !effectiveNext.footer.quota) { stopQuotaRefreshTimer(); quotaCache?.stop(); }
+    footerSettings = effectiveNext.footer;
     if (!animations && welcomeInterval) {
       clearInterval(welcomeInterval);
       welcomeInterval = undefined;
       welcomeFrame = 0;
     }
     installUi(ctx);
-    if (enabled && next.composer) composer.enable(ctx);
+    if (enabled && effectiveNext.composer) composer.enable(ctx);
     else composer.disable(ctx);
-    composer.setMascot(next.mascot);
+    composer.setMascot(effectiveNext.mascot);
     updateTaskWidget(ctx);
     composer.setActivity(enabled ? working.phase : "idle", animations);
     suggest.sync();
@@ -847,7 +878,7 @@ export default function piJar(pi: ExtensionAPI): void {
     welcomeTui?.requestRender();
     // Quota shown again (field or UI back on): hiding it stopped lookups and dropped the cache.
     if (!quotaShown) refreshQuota(ctx);
-    if (options.persist !== false) persistVisualPreferences(next, ctx, accentChanged ? accentTheme(next.accent) : undefined);
+    if (options.persist !== false) persistVisualPreferences(effectiveNext, ctx, accentChanged ? accentTheme(effectiveNext.accent) : undefined);
   };
 
   let switchingProfile = false;
@@ -919,7 +950,10 @@ export default function piJar(pi: ExtensionAPI): void {
       (next) => applyVisualSettings(next, ctx), loadedAccents(ctx), piPreferences(ctx), profileStore ? {
         activeName: () => profileStore?.activeName ?? "Default",
         open: (action) => profileUi(ctx, action)
-      } : undefined, () => openAccountManager(ctx, accounts)); }
+      } : undefined, () => openAccountManager(ctx, accounts), {
+        effective: () => accounts.policy(),
+        readOnlyReason: () => accounts.readOnlyPolicyReason()
+      }); }
     finally { settingsOpen = false; }
   };
   pi.registerCommand("profiles", {
@@ -1146,7 +1180,7 @@ export default function piJar(pi: ExtensionAPI): void {
     sampleFooter(ctx);
   });
   pi.on("model_select", (_event, ctx) => {
-    accounts.clearQuotaStatuses(ctx, ctx.model?.provider);
+    accounts.syncModelStatus(ctx);
     sampleFooter(ctx);
     refreshQuota(ctx);
   });
