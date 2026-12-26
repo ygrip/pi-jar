@@ -1,14 +1,61 @@
 import type { AuthInteraction, Provider } from "@earendil-works/pi-ai";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type { Binding } from "./account-continuity.ts";
 import { AccountStore, type AccountDefinition } from "./account-store.ts";
-import { AccountRouter } from "./account-router.ts";
-import { activeQuota, QUOTA_PREFIX, QUOTA_TTL_MS } from "./quota.ts";
-import { promptText } from "./dialogs.ts";
+import { AccountRouter, type AccountRouteStatus } from "./account-router.ts";
+import { activeQuota, isQuotaFresh, QUOTA_PREFIX, QUOTA_TTL_MS } from "./quota.ts";
+import { promptChoice, promptText } from "./dialogs.ts";
 import { showDeviceCodeDialog } from "./device-login.ts";
 import { cleanText } from "./status.ts";
 import { formatLoginLink, openLoginBrowser } from "./login-browser.ts";
 import { getCapabilities } from "@earendil-works/pi-tui";
 import { ACCOUNT_ROUTING_ENV, ACCOUNT_ROUTING_MODES, isUnsafeRouting, parseAccountRouting, unsafeAccountRouting, withRoutingMode, type AccountRoutingSettings } from "./account-settings.ts";
+
+export type ProviderRoutingKind = "managed" | "blocked" | "off" | "native";
+export interface ProviderRoutingInfo {
+  kind: ProviderRoutingKind;
+  routed: boolean;
+  continuityWrapped: boolean;
+  reason?: string;
+}
+export interface AccountsOptions {
+  readOnly?: boolean | (() => boolean);
+  readOnlyReason?: string;
+}
+
+function policyMatches(actual: AccountRoutingSettings, expected: AccountRoutingSettings): boolean {
+  if (actual.mode !== expected.mode || actual.invalid !== expected.invalid) return false;
+  if (actual.accounts.length !== expected.accounts.length) return false;
+  for (let index = 0; index < actual.accounts.length; index++) {
+    if (actual.accounts[index] !== expected.accounts[index]) return false;
+  }
+  const actualPins = Object.entries(actual.pinned ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  const expectedPins = Object.entries(expected.pinned ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  if (actualPins.length !== expectedPins.length) return false;
+  for (let index = 0; index < actualPins.length; index++) {
+    if (actualPins[index]![0] !== expectedPins[index]![0] || actualPins[index]![1] !== expectedPins[index]![1]) return false;
+  }
+  return true;
+}
+
+function formatQuotaSummary(account: AccountRouteStatus, now: number): string {
+  if (account.quotaState === "health-error") return `health error (${account.healthError ?? "unreadable"}; run /jar accounts repair ${account.name})`;
+  if ((account.blockedUntil ?? 0) > now) return `cooldown until ${new Date(account.blockedUntil!).toISOString()}`;
+  if (account.quotaState === "exhausted") {
+    return account.resetsAt
+      ? `0% remaining (resets ${new Date(account.resetsAt).toISOString()})`
+      : "0% remaining (reset time unknown)";
+  }
+  if (account.quotaState === "stale-exhausted") {
+    return account.warning ? "stale quota (0% last seen, reset unknown; lookup failed)" : "stale quota (0% last seen, reset unknown)";
+  }
+  if (account.remaining !== undefined) {
+    return `${account.quotaStale ? "stale " : ""}${account.remaining}% remaining`;
+  }
+  if (account.quotaState === "lookup-failed") return "quota lookup failed";
+  if (account.quotaState === "stale") return "quota stale";
+  return "quota unknown";
+}
 
 /** Parent settings are captured at each child launch; no secrets travel in the environment. */
 export function inheritedAccountRouting(): AccountRoutingSettings | undefined {
@@ -26,33 +73,113 @@ export class Accounts {
   private settings: () => AccountRoutingSettings;
   private update: (settings: AccountRoutingSettings, ctx: ExtensionContext) => void;
   private openBrowser: (url: string) => void;
+  private readOnly?: boolean | (() => boolean);
+  private readOnlyReason?: string;
   onQuotaChange?: () => void;
   constructor(pi: ExtensionAPI, settings: () => AccountRoutingSettings,
     update: (settings: AccountRoutingSettings, ctx: ExtensionContext) => void, directory = getAgentDir(),
-    openBrowser: (url: string) => void = openLoginBrowser) {
+    openBrowser: (url: string) => void = openLoginBrowser, options?: AccountsOptions) {
     this.pi = pi;
     this.settings = settings;
     this.update = update;
     this.openBrowser = openBrowser;
+    this.readOnly = options?.readOnly;
+    this.readOnlyReason = options?.readOnlyReason;
     this.store = new AccountStore(directory);
     this.router = new AccountRouter(this.store, settings);
   }
   environment(): Record<string, string> { return { [ACCOUNT_ROUTING_ENV]: JSON.stringify(this.settings()) }; }
   policy(): AccountRoutingSettings { return this.settings(); }
+  isReadOnlyPolicy(): boolean {
+    return typeof this.readOnly === "function" ? this.readOnly() : Boolean(this.readOnly);
+  }
+  readOnlyPolicyReason(): string | undefined {
+    if (!this.isReadOnlyPolicy()) return undefined;
+    return this.readOnlyReason ?? "Account routing policy is inherited from the parent session and is read-only in this worker";
+  }
+  private assertWritablePolicy(): void {
+    const reason = this.readOnlyPolicyReason();
+    if (reason) throw new Error(reason);
+  }
+  private applyPolicyUpdate(next: AccountRoutingSettings, ctx: ExtensionContext): void {
+    this.assertWritablePolicy();
+    this.update(next, ctx);
+    if (!policyMatches(this.settings(), next)) {
+      throw new Error("Account routing policy is inherited or read-only; the requested change did not take effect");
+    }
+  }
+  /**
+   * Single effective routing predicate shared across provider wrappers, footer, quota lookup,
+   * /usage, status and account UI. Distinguishes managed routing, fail-closed policy lock,
+   * routing off, and native/unmanaged providers (including continuity-only wrappers).
+   */
+  providerRouting(provider: string | undefined): ProviderRoutingInfo {
+    const continuityWrapped = provider !== undefined && this.originals.has(provider);
+    if (!provider) return { kind: "native", routed: false, continuityWrapped: false };
+    if (this.router.configurationError) {
+      return { kind: "blocked", routed: true, continuityWrapped, reason: this.router.configurationError };
+    }
+    const policy = this.settings();
+    if (isUnsafeRouting(policy)) {
+      let hasAccounts = true;
+      try { hasAccounts = this.store.list().length > 0; } catch { /* fail closed */ }
+      if (hasAccounts) return { kind: "blocked", routed: true, continuityWrapped, reason: policy.invalid };
+      return { kind: "native", routed: false, continuityWrapped };
+    }
+    if (policy.mode === "off") {
+      return { kind: "off", routed: false, continuityWrapped };
+    }
+    try {
+      const hasProviderAccount = this.store.list().some(account => account.provider === provider);
+      if (hasProviderAccount) return { kind: "managed", routed: true, continuityWrapped };
+      return { kind: "native", routed: false, continuityWrapped };
+    } catch {
+      return { kind: "blocked", routed: true, continuityWrapped, reason: "Account configuration is unreadable" };
+    }
+  }
   routesProvider(provider: string | undefined): boolean {
-    return provider !== undefined && this.settings().mode !== "off" && this.originals.has(provider);
+    return this.providerRouting(provider).routed;
+  }
+  /** Current session's persisted continuity binding for `providerId`, if any. */
+  sessionBinding(providerId: string): Binding | undefined {
+    const session = this.store.currentSession?.();
+    if (!session) return undefined;
+    try { return this.store.continuity.binding(providerId, session.id); }
+    catch { return undefined; }
   }
   clearQuotaStatuses(ctx: ExtensionContext, keepProvider?: string): void {
     if (!ctx.hasUI || typeof ctx.ui.setStatus !== "function") return;
     let providers: string[] = [];
-    try { providers = [...new Set(this.store.list().map(account => account.provider))]; }
-    catch { providers = [...new Set(ctx.modelRegistry.getAll().map(model => model.provider))]; }
+    try { providers = [...new Set([...this.originals.keys(), ...this.store.list().map(account => account.provider)])]; }
+    catch { providers = [...new Set([...this.originals.keys(), ...ctx.modelRegistry.getAll().map(model => model.provider)])]; }
     for (const provider of providers) {
-      if (provider !== keepProvider) ctx.ui.setStatus(QUOTA_PREFIX + provider, undefined);
+      if (provider !== keepProvider || !this.routesProvider(provider)) {
+        ctx.ui.setStatus(QUOTA_PREFIX + provider, undefined);
+      }
     }
+  }
+  /** Keep footer account marker and quota statuses consistent with the active model and effective routing state. */
+  syncModelStatus(ctx: ExtensionContext): void {
+    const provider = ctx.model?.provider;
+    this.clearQuotaStatuses(ctx, provider);
+    if (!ctx.hasUI || typeof ctx.ui.setStatus !== "function") return;
+    if (!provider || !this.routesProvider(provider)) {
+      ctx.ui.setStatus("pi-jar.account", undefined);
+      return;
+    }
+    const dispatched = this.router.lastDispatchedAccount(provider);
+    const bound = this.sessionBinding(provider);
+    const policy = this.settings();
+    const stillValid = Boolean(dispatched)
+      && !isUnsafeRouting(policy)
+      && (!bound || bound.account === dispatched)
+      && (!policy.accounts.length || policy.accounts.includes(dispatched!))
+      && (!policy.pinned?.[provider] || policy.pinned[provider] === dispatched);
+    ctx.ui.setStatus("pi-jar.account", stillValid ? `account:${dispatched}` : undefined);
   }
   async refreshQuota(provider?: string): Promise<void> {
     if (this.settings().mode === "off" || isUnsafeRouting(this.settings())) return;
+    if (provider !== undefined && !this.routesProvider(provider)) return;
     await this.router.refreshActiveQuota(provider);
   }
   async refreshConfiguredQuota(providerId: string, ctx: ExtensionContext, skipNative = false): Promise<void> {
@@ -88,15 +215,17 @@ export class Accounts {
       if (!id) return undefined;
       return { id, hasHistory: () => ctx.sessionManager.getEntries().some(entry => entry.type === "message" && entry.message.role === "assistant") };
     };
-    this.clearQuotaStatuses(ctx);
     this.router.onQuotaChange = () => this.onQuotaChange?.();
     this.router.onRoute = (name, provider, health) => {
       if (!ctx.hasUI || typeof ctx.ui.setStatus !== "function") return;
+      if (!this.routesProvider(provider)) return;
+      if (ctx.model?.provider && ctx.model.provider !== provider) return;
       ctx.ui.setStatus("pi-jar.account", `account:${name}`);
       let status: string | undefined;
-      const quota = activeQuota(health.quota, Date.now());
-      if (quota && health.checkedAt && health.checkedAt + QUOTA_TTL_MS > Date.now()) {
-        status = JSON.stringify({ ...quota, expiresAt: health.checkedAt + QUOTA_TTL_MS });
+      const now = Date.now();
+      const quota = activeQuota(health.quota, now, health.checkedAt);
+      if (quota && isQuotaFresh(health.checkedAt, now)) {
+        status = JSON.stringify({ ...quota, expiresAt: health.checkedAt! + QUOTA_TTL_MS });
       }
       ctx.ui.setStatus(QUOTA_PREFIX + provider, status);
       this.onQuotaChange?.();
@@ -104,10 +233,12 @@ export class Accounts {
     const policy = this.settings();
     if (isUnsafeRouting(policy)) {
       this.blockUnsafePolicy(ctx, policy.invalid!);
+      this.syncModelStatus(ctx);
       return;
     }
     if (policy.mode === "off") {
       this.restoreNativeProviders(ctx);
+      this.syncModelStatus(ctx);
       return;
     }
     let definitions: AccountDefinition[];
@@ -116,6 +247,7 @@ export class Accounts {
       // Startup event errors must not silently send a prompt using Pi's unrelated primary login.
       this.router.configurationError = "Account configuration is unsafe or malformed; fix storage or turn routing off";
       this.installProviders(ctx, new Set(ctx.modelRegistry.getAll().map(model => model.provider)));
+      this.syncModelStatus(ctx);
       throw error;
     }
     this.router.configurationError = undefined;
@@ -126,6 +258,7 @@ export class Accounts {
       this.originals.delete(id);
     }
     this.installProviders(ctx, this.store.continuity.exists() ? new Set([...providers, ...ctx.modelRegistry.getAll().map(model => model.provider)]) : providers);
+    this.syncModelStatus(ctx);
   }
   private restoreNativeProviders(ctx: ExtensionContext): void {
     if (ctx.hasUI && this.originals.size && typeof ctx.ui.setStatus === "function") {
@@ -172,10 +305,7 @@ export class Accounts {
       const provider = ctx.modelRegistry.getProvider(id);
       if (!provider) continue;
       this.originals.set(id, provider);
-      this.pi.registerProvider(this.router.wrap(provider, () => {
-        if (this.router.configurationError) return true;
-        try { return this.store.list().some(account => account.provider === id); } catch { return true; }
-      }));
+      this.pi.registerProvider(this.router.wrap(provider, () => this.routesProvider(id)));
     }
   }
   async ready(ctx: ExtensionContext): Promise<void> {
@@ -197,8 +327,10 @@ export class Accounts {
     }
     this.sync(ctx);
     if (this.settings().mode === "off" || !this.originals.size) return;
+    const managed = [...this.originals.keys()].filter(id => this.routesProvider(id));
+    if (!managed.length) return;
     // Publish account-backed availability before default/profile role activation; no catalog IO.
-    await ctx.modelRegistry.refresh({ providers: [...this.originals.keys()], allowNetwork: false });
+    await ctx.modelRegistry.refresh({ providers: managed, allowNetwork: false });
   }
   private interaction(ctx: ExtensionContext, controller: AbortController, preferDeviceCode = false): AuthInteraction & { dispose(): void } {
     let closeDeviceCode: (() => void) | undefined;
@@ -253,23 +385,24 @@ export class Accounts {
     };
     return interaction;
   }
-  /** Pin a named account for one provider, or restore automatic routing for that provider. */
-  pin(providerId: string, name: string | undefined, ctx: ExtensionContext): void {
-    const current = this.requireTrustedPolicy();
-    if (name) {
-      const account = this.store.list().find(item => item.name === name);
-      if (!account || account.provider !== providerId) {
-        throw new Error(`Account ${name} is not configured for provider ${providerId}`);
-      }
-      if (!this.store.hasCredentials(account)) {
-        throw new Error(`Account ${name} has no available credentials. Sign in again or restore its environment variable first`);
-      }
-      if (current.accounts.length && !current.accounts.includes(name)) {
-        throw new Error(`Account ${name} is excluded by this profile's allowlist`);
-      }
-    } else if (!this.store.list().some(account => account.provider === providerId)) {
-      throw new Error(`No configured accounts for ${providerId}`);
+  private validateTargetAccount(providerId: string, name: string, policy: AccountRoutingSettings): AccountDefinition {
+    const account = this.store.list().find(item => item.name === name);
+    if (!account || account.provider !== providerId) {
+      throw new Error(`Account ${name} is not configured for provider ${providerId}`);
     }
+    if (!this.store.hasCredentials(account)) {
+      throw new Error(`Account ${name} has no available credentials. Sign in again or restore its environment variable first`);
+    }
+    if (policy.accounts.length && !policy.accounts.includes(name)) {
+      throw new Error(`Account ${name} is excluded by this profile's allowlist`);
+    }
+    const health = this.store.readHealth(name);
+    if (!health.ok) {
+      throw new Error(`Account ${name} has an unreadable health cache (${health.error}); repair it with /jar accounts repair ${name} first`);
+    }
+    return account;
+  }
+  private buildPinPolicy(current: AccountRoutingSettings, providerId: string, name: string | undefined): AccountRoutingSettings {
     const nextPinned = { ...current.pinned };
     if (name) nextPinned[providerId] = name;
     else delete nextPinned[providerId];
@@ -277,16 +410,201 @@ export class Accounts {
     // Explicitly pinning an account turns routing on. Unpinning / choosing
     // Automatic while routing is off must preserve native Pi authentication.
     const active = { ...rest, mode: name && rest.mode === "off" ? "sticky" as const : rest.mode };
-    this.update(Object.keys(nextPinned).length ? { ...active, pinned: nextPinned } : active, ctx);
+    return Object.keys(nextPinned).length ? { ...active, pinned: nextPinned } : active;
+  }
+  /**
+   * Pin a named account for future routing on one provider, or clear the pin to restore automatic
+   * initial selection. Refuses to silently create a pin that conflicts with the current session's
+   * persisted binding (unless explicitly invoked for a fresh session).
+   */
+  pin(providerId: string, name: string | undefined, ctx: ExtensionContext, options?: { allowConflict?: boolean }): void {
+    this.assertWritablePolicy();
+    const current = this.requireTrustedPolicy();
+    if (name) {
+      this.validateTargetAccount(providerId, name, current);
+    } else if (!this.store.list().some(account => account.provider === providerId)) {
+      throw new Error(`No configured accounts for ${providerId}`);
+    }
+    const bound = this.sessionBinding(providerId);
+    if (name && bound && bound.account !== name && !options?.allowConflict) {
+      throw new Error(
+        `Current session is bound to ${providerId}/${bound.account}; pinning ${providerId}/${name} would conflict with this session's binding. ` +
+        `Use /jar accounts handoff ${providerId} ${name} (fresh private session), /jar accounts handoff ${providerId} ${name} portable (continue with portable history), or /jar accounts to transition interactively.`
+      );
+    }
+    if (!name && current.mode === "off" && !current.pinned?.[providerId]) {
+      ctx.ui.notify(`Routing is off (${providerId} uses native Pi auth). Choose a routing strategy with /jar accounts mode sticky|round-robin|quota-first to enable automatic account selection.`, "info");
+      return;
+    }
+    const next = this.buildPinPolicy(current, providerId, name);
+    this.applyPolicyUpdate(next, ctx);
+    this.syncModelStatus(ctx);
+    let notice: string;
+    if (name) {
+      const sessionNote = bound
+        ? ` Matches current session binding (${bound.provider}/${bound.account}).`
+        : ` Current session is unbound; the next ${providerId} request will select ${name}.`;
+      notice = `Default pin for ${providerId} set to ${name}.${sessionNote}`;
+    } else if (current.mode === "off") {
+      notice = `Cleared saved default pin for ${providerId}; routing remains off (native Pi auth).`;
+    } else {
+      notice = `Automatic account selection restored for ${providerId} (${current.mode} for new sessions).` +
+        (bound ? ` Current session stays bound to ${bound.provider}/${bound.account}.` : "");
+    }
+    ctx.ui.notify(notice, "info");
+  }
+
+  /**
+   * Explicitly transition an idle bound session to another account of the same provider with
+   * user-approved portable history (stripping foreign reasoning/signatures/response IDs and
+   * isolating wire identity). Uses a cross-process CAS revision fence.
+   */
+  async transitionSession(providerId: string, name: string, ctx: ExtensionContext): Promise<"transitioned" | "pinned" | "cancelled"> {
+    this.assertWritablePolicy();
+    const policy = this.requireTrustedPolicy();
+    this.validateTargetAccount(providerId, name, policy);
     const session = this.store.currentSession?.();
-    const bound = session && this.store.continuity.binding(providerId, session.id);
-    const notice = name ? `Pinned ${providerId} to ${name} (no automatic failover to another account for this provider)`
-      : `Automatic account selection restored for ${providerId}`;
-    ctx.ui.notify(notice + (bound ? `\nCurrent session keeps ${bound.provider}/${bound.account} affinity for this provider; other providers and routing off can continue with portable history. Use /jar accounts handoff to change this provider account.` : ""), "info");
+    const bound = session ? this.store.continuity.binding(providerId, session.id) : undefined;
+    if (!bound || bound.account === name) {
+      this.pin(providerId, name, ctx);
+      return "pinned";
+    }
+    if (!ctx.isIdle?.() || this.router.hasInFlightSession(session!.id)) {
+      throw new Error("Wait until the current model request finishes before transitioning accounts");
+    }
+    if (!ctx.hasUI || typeof ctx.ui.confirm !== "function") {
+      throw new Error("Portable account transition requires an idle interactive session");
+    }
+    const approved = await ctx.ui.confirm(
+      `Continue session on ${providerId}/${name}?`,
+      `This session is currently bound to ${providerId}/${bound.account}. Continuing on ${providerId}/${name} will send ordinary conversation text and completed tool results to ${name} (which may belong to a different workspace or organization). Foreign reasoning, signatures, response IDs and wire cache state will be stripped/isolated; the original saved transcript stays intact. Provider rate limits and quotas still apply.`
+    );
+    if (!approved) return "cancelled";
+
+    // Re-validate after confirmation in case the session became busy or policy/allowlist changed.
+    if (!ctx.isIdle?.() || this.router.hasInFlightSession(session!.id)) {
+      throw new Error("Session became busy during confirmation; account binding was not changed");
+    }
+    this.assertWritablePolicy();
+    const freshPolicy = this.requireTrustedPolicy();
+    this.validateTargetAccount(providerId, name, freshPolicy);
+
+    const transitioned = this.store.continuity.transition(providerId, session!.id, bound.account, name, bound.revision);
+    try {
+      const next = this.buildPinPolicy(freshPolicy, providerId, name);
+      this.applyPolicyUpdate(next, ctx);
+    } catch (error) {
+      // Roll back the binding transition if updating the policy failed so binding and policy stay consistent.
+      try { this.store.continuity.transition(providerId, session!.id, name, bound.account, transitioned.revision); }
+      catch { /* best-effort rollback */ }
+      throw error;
+    }
+    if (ctx.hasUI && typeof ctx.ui.setStatus === "function") {
+      ctx.ui.setStatus("pi-jar.account", undefined);
+      ctx.ui.setStatus(QUOTA_PREFIX + providerId, undefined);
+    }
+    ctx.ui.notify(
+      `Transitioned this session from ${providerId}/${bound.account} to ${providerId}/${name} (portable history; foreign reasoning/signatures will be stripped on the next request). Default pin for ${providerId} set to ${name}.`,
+      "info"
+    );
+    return "transitioned";
+  }
+
+  /** Explicitly start a blank native session pinned to an eligible account without transferring history. */
+  async handoffFresh(providerId: string, name: string, ctx: ExtensionContext): Promise<"started" | "cancelled"> {
+    this.assertWritablePolicy();
+    const policy = this.requireTrustedPolicy();
+    const selected = this.store.list().find(a => a.provider === providerId && a.name === name);
+    if (!selected || !this.store.hasCredentials(selected) || (policy.accounts.length && !policy.accounts.includes(name))) {
+      throw new Error("Handoff account is unavailable or excluded by the current profile");
+    }
+    const health = this.store.readHealth(name);
+    if (!health.ok) {
+      throw new Error(`Handoff account ${name} has an unreadable health cache (${health.error}); run /jar accounts repair ${name} first`);
+    }
+    if (!ctx.isIdle?.() || !ctx.hasUI || !("newSession" in ctx) || typeof ctx.newSession !== "function") {
+      throw new Error("Account handoff requires an idle interactive command session");
+    }
+    const approved = await ctx.ui.confirm(
+      "Start a fresh account session?",
+      `This will create a blank session and pin ${providerId} to ${name}. No prior messages, tool results, or reasoning will be transferred. The original session stays saved.`
+    );
+    if (!approved) return "cancelled";
+    const commandContext = ctx as ExtensionCommandContext;
+    const result = await commandContext.newSession({
+      withSession: fresh => {
+        this.pin(providerId, name, fresh, { allowConflict: true });
+        return Promise.resolve();
+      }
+    });
+    return result.cancelled ? "cancelled" : "started";
+  }
+
+  /**
+   * Guided account switch for interactive UI and CLI. When the current session is already bound to a
+   * different account of this provider, offers an explicit idle choice: stay, portable history
+   * transition, or fresh private session — never creating a silent conflicting pin.
+   */
+  async switchAccount(providerId: string, name: string | undefined, ctx: ExtensionContext): Promise<void> {
+    if (!name) {
+      this.pin(providerId, undefined, ctx);
+      return;
+    }
+    this.assertWritablePolicy();
+    const policy = this.requireTrustedPolicy();
+    this.validateTargetAccount(providerId, name, policy);
+    const session = this.store.currentSession?.();
+    const bound = session ? this.store.continuity.binding(providerId, session.id) : undefined;
+    if (!bound || bound.account === name) {
+      this.pin(providerId, name, ctx);
+      return;
+    }
+    if (!ctx.isIdle?.() || this.router.hasInFlightSession(session!.id)) {
+      throw new Error("Wait until the current model request finishes before switching accounts");
+    }
+    if (!ctx.hasUI || ctx.mode !== "tui") {
+      this.pin(providerId, name, ctx);
+      return;
+    }
+    const canStartFresh = "newSession" in ctx && typeof ctx.newSession === "function";
+    const choices = [
+      `Stay on ${bound.account} (cancel — no changes)`,
+      `Continue this session on ${name} (portable history handoff)`,
+      canStartFresh
+        ? `Start a fresh private session on ${name} (blank context)`
+        : `Stage /jar accounts handoff ${providerId} ${name} (fresh private session)`
+    ];
+    const choice = await promptChoice(
+      ctx,
+      `Switch ${providerId} session account: ${bound.account} → ${name}`,
+      `This session is bound to ${providerId}/${bound.account}. Choose how to switch to ${name}; nothing changes unless you confirm.`,
+      choices,
+      0
+    );
+    if (choice === undefined || choice === 0) return;
+    if (choice === 1) {
+      await this.transitionSession(providerId, name, ctx);
+      return;
+    }
+    if (canStartFresh) {
+      await this.handoffFresh(providerId, name, ctx);
+      return;
+    }
+    ctx.ui.setEditorText?.(`/jar accounts handoff ${providerId} ${name}`);
+    ctx.ui.notify(`Run /jar accounts handoff ${providerId} ${name} to open a fresh private session on ${name}.`, "info");
+  }
+
+  /** Repair a corrupt per-account health cache without deleting credentials or continuity files. */
+  repairHealth(name: string, ctx: ExtensionContext): void {
+    if (ctx.isIdle && !ctx.isIdle()) throw new Error("Wait until the current model request finishes before repairing account health");
+    this.store.repairHealth(name);
+    this.router.invalidate(name);
+    ctx.ui.notify(`Repaired health cache for ${name}. Credentials and session continuity files were preserved.`, "info");
   }
 
   /** Sign out without touching another provider or Pi's primary credentials. */
   async logout(name: string, ctx: ExtensionContext): Promise<void> {
+    this.assertWritablePolicy();
     if (!ctx.isIdle()) throw new Error("Finish the current model request before signing out");
     // Stop old background quota probes before touching credential/health files.
     this.router.invalidate(name);
@@ -295,13 +613,14 @@ export class Accounts {
     const pins = Object.fromEntries(Object.entries(current.pinned ?? {})
       .filter(([, account]) => account !== name));
     const { pinned: _previous, ...rest } = current;
-    this.update(Object.keys(pins).length ? { ...rest, pinned: pins } : rest, ctx);
+    this.applyPolicyUpdate(Object.keys(pins).length ? { ...rest, pinned: pins } : rest, ctx);
     await this.ready(ctx);
     ctx.ui.notify(`Signed out ${name} locally. The account label remains available for reconnecting.`, "info");
   }
 
   /** Remove only the selected account's private storage; never touch Pi's primary login. */
   async remove(name: string, ctx: ExtensionContext): Promise<void> {
+    this.assertWritablePolicy();
     if (!ctx.isIdle()) throw new Error("Wait until the current model request finishes before removing an account");
     const current = this.settings();
     // An empty allowlist means ALL accounts, not NONE. Removing its last
@@ -314,7 +633,7 @@ export class Accounts {
     this.store.remove(name);
     const pins = Object.fromEntries(Object.entries(current.pinned ?? {}).filter(([, account]) => account !== name));
     const { pinned: _previous, ...rest } = current;
-    this.update(Object.keys(pins).length
+    this.applyPolicyUpdate(Object.keys(pins).length
       ? { ...rest, accounts: current.accounts.filter(item => item !== name), pinned: pins }
       : { ...rest, accounts: current.accounts.filter(item => item !== name) }, ctx);
     await this.ready(ctx);
@@ -404,26 +723,51 @@ export class Accounts {
     const [action, providerId, name, env, ...extra] = args.trim().split(/\s+/);
     if (!action || action === "list") {
       await this.ready(ctx);
+      const now = Date.now();
+      const policy = this.settings();
+      const session = this.store.currentSession?.();
       const rows = this.router.status().map(account => {
-        let quota = "quota unknown";
-        if (account.remaining !== undefined) quota = `${account.remaining}% remaining`;
-        if ((account.blockedUntil ?? 0) > Date.now()) quota = `cooldown until ${new Date(account.blockedUntil!).toISOString()}`;
+        const quota = formatQuotaSummary(account, now);
+        const bound = session ? this.sessionBinding(account.provider)?.account === account.name : false;
+        const pinned = policy.pinned?.[account.provider] === account.name;
+        const excluded = policy.accounts.length > 0 && !policy.accounts.includes(account.name);
+        const tags = [
+          bound ? "session bound" : "",
+          pinned ? "default pin" : "",
+          account.lastUsed ? "last used" : "",
+          excluded ? "excluded" : ""
+        ].filter(Boolean).join(" · ");
         let warning = "";
-        if (account.warning) warning = ` · ${account.warning}`;
+        if (account.warning && account.quotaState !== "health-error") warning = ` · ${account.warning}`;
         let catalog = "";
         if (account.catalogRefreshedAt !== undefined) {
           catalog = ` · models ${account.catalogStatus ?? "refreshed"} ${new Date(account.catalogRefreshedAt).toISOString()}`;
         }
-        return `${account.name}: ${account.provider} · ${quota}${account.lastUsed ? " · last used" : ""}${catalog}${warning}`;
+        return `${account.name}: ${account.provider} · ${quota}${tags ? " · " + tags : ""}${catalog}${warning}`;
       });
-      const policy = this.settings();
-      const state = isUnsafeRouting(policy) ? `BLOCKED, unsafe policy (${policy.invalid}); reset with /jar accounts mode off|sticky|round-robin|quota-first` : policy.mode;
-      const session = this.store.currentSession?.();
-      const bound = session && this.store.list().map(account => this.store.continuity.binding(account.provider, session.id)).filter((binding, index, all) => binding && all.findIndex(b => b?.provider === binding.provider) === index);
-      const continuity = bound?.length ? `Session provider affinity: ${bound.map(b => b && b.provider + "/" + b.account).join(", ")}. Model/provider switching and native mode preserve portable history. Use /jar accounts handoff PROVIDER NAME for an isolated account session.`
-        : session?.hasHistory() && policy.mode !== "off" ? "Legacy session will continue using portable history; unverified provider replay state is omitted."
-        : "New sessions select an eligible account per provider.";
-      ctx.ui.notify(`Account routing: ${state}\n${continuity}\n${rows.join("\n") || "No accounts configured"}`, "info");
+      const readOnlyNote = this.isReadOnlyPolicy() ? " (inherited, read-only)" : "";
+      const state = isUnsafeRouting(policy)
+        ? `BLOCKED, unsafe policy (${policy.invalid})${readOnlyNote}; ${this.isReadOnlyPolicy() ? "cannot be changed in this worker" : "reset with /jar accounts mode off|sticky|round-robin|quota-first"}`
+        : `${policy.mode === "off" ? "off (native Pi auth)" : `${policy.mode} (initial selection for new sessions)`}${readOnlyNote}`;
+      const pins = Object.entries(policy.pinned ?? {});
+      const pinSummary = pins.length ? `Default profile pins: ${pins.map(([p, a]) => `${p}/${a}`).join(", ")}.` : "";
+      const boundList = session
+        ? [...new Set(this.store.list().map(account => account.provider))]
+          .map(provider => this.sessionBinding(provider))
+          .filter((binding): binding is Binding => Boolean(binding))
+        : [];
+      const activeModelProvider = ctx.model?.provider;
+      const modelRouting = activeModelProvider ? this.providerRouting(activeModelProvider) : undefined;
+      const activeProviderNote = activeModelProvider && modelRouting
+        ? `Active provider ${activeModelProvider}: ${modelRouting.kind}${modelRouting.continuityWrapped && !modelRouting.routed ? " (continuity-protected)" : ""}.`
+        : "";
+      const continuity = boundList.length
+        ? `Session affinity: ${boundList.map(b => `${b.provider}/${b.account}`).join(", ")}. Active sessions stay on their bound account (no automatic 429 failover). Use /jar accounts handoff PROVIDER NAME [portable] or /jar accounts to transition.`
+        : session?.hasHistory() && policy.mode !== "off"
+          ? "Legacy session will continue using portable history; unverified provider replay state is omitted."
+          : "New sessions select an eligible account per provider according to the routing strategy.";
+      const header = [`Account routing: ${state}`, activeProviderNote, pinSummary, continuity].filter(Boolean).join("\n");
+      ctx.ui.notify(`${header}\n${rows.join("\n") || "No accounts configured"}`, "info");
       return;
     }
     if (action === "usage" && !providerId) {
@@ -431,18 +775,16 @@ export class Accounts {
       ctx.ui.notify(rows.length ? rows.join("\n") : "No routed usage observed in this process", "info");
       return;
     }
-    if (action === "handoff" && providerId && name && !env && !extra.length) {
-      const policy = this.requireTrustedPolicy();
-      const selected = this.store.list().find(a => a.provider === providerId && a.name === name);
-      if (!selected || !this.store.hasCredentials(selected) || (policy.accounts.length && !policy.accounts.includes(name)))
-        throw new Error("Handoff account is unavailable or excluded by the current profile");
-      if (!ctx.isIdle() || !ctx.hasUI || !("newSession" in ctx) || typeof ctx.newSession !== "function")
-        throw new Error("Account handoff requires an idle interactive command session");
-      if (!await ctx.ui.confirm("Start a fresh account session?", "This will create a blank session and pin " + providerId + " to " + name + ". No prior messages, tool results, or reasoning will be transferred. The original session stays saved."))
+    if (action === "handoff" && providerId && name && !extra.length && (!env || env === "portable" || env === "fresh")) {
+      if (env === "portable") {
+        await this.transitionSession(providerId, name, ctx);
         return;
-      const commandContext = ctx as ExtensionCommandContext;
-      const result = await commandContext.newSession({ withSession: fresh => { this.pin(providerId, name, fresh); return Promise.resolve(); } });
-      if (result.cancelled) return;
+      }
+      await this.handoffFresh(providerId, name, ctx);
+      return;
+    }
+    if (action === "repair" && providerId && !name) {
+      this.repairHealth(providerId, ctx);
       return;
     }
     if (action === "logout" && providerId && !name) {
@@ -465,7 +807,7 @@ export class Accounts {
       return;
     }
     if (action === "pin" && providerId && name && !env && !extra.length) {
-      this.pin(providerId, name, ctx);
+      await this.switchAccount(providerId, name, ctx);
       return;
     }
     if (action === "auto" && providerId && !name) {
@@ -473,11 +815,12 @@ export class Accounts {
       return;
     }
     if (action === "mode" && ACCOUNT_ROUTING_MODES.includes(providerId as never) && !name) {
-      this.update(withRoutingMode(this.settings(), providerId as AccountRoutingSettings["mode"]), ctx);
+      this.applyPolicyUpdate(withRoutingMode(this.settings(), providerId as AccountRoutingSettings["mode"]), ctx);
       await this.ready(ctx);
       return;
     }
     if (action === "use" && providerId && !name) {
+      this.assertWritablePolicy();
       let accounts: string[] = [];
       if (providerId !== "all") {
         accounts = providerId.split(",");
@@ -489,12 +832,13 @@ export class Accounts {
       const pins = Object.fromEntries(Object.entries(current.pinned ?? {})
         .filter(([, account]) => !accounts.length || accounts.includes(account)));
       const { pinned: _previous, ...rest } = current;
-      this.update(Object.keys(pins).length ? { ...rest, accounts, pinned: pins } : { ...rest, accounts }, ctx);
+      this.applyPolicyUpdate(Object.keys(pins).length ? { ...rest, accounts, pinned: pins } : { ...rest, accounts }, ctx);
+      this.syncModelStatus(ctx);
       return;
     }
     if (!["add", "login", "login-device"].includes(action) || !providerId || !name || extra.length
       || (action === "add" && (!env || !/^[A-Z_][A-Z0-9_]{0,127}$/.test(env))) || (action !== "add" && env)) {
-      throw new Error("Usage: /jar accounts [manage|list|usage|handoff PROVIDER NAME|logout NAME|remove NAME|recover NAME|mode off/sticky/round-robin/quota-first|use all/name1,name2|pin PROVIDER NAME|auto PROVIDER|add PROVIDER NAME ENV_VAR|login PROVIDER NAME|login-device PROVIDER NAME|refresh-models [PROVIDER]]");
+      throw new Error("Usage: /jar accounts [manage|list|usage|handoff PROVIDER NAME [fresh|portable]|repair NAME|logout NAME|remove NAME|recover NAME|mode off/sticky/round-robin/quota-first|use all/name1,name2|pin PROVIDER NAME|auto PROVIDER|add PROVIDER NAME ENV_VAR|login PROVIDER NAME|login-device PROVIDER NAME|refresh-models [PROVIDER]]");
     }
     if (!ctx.isIdle()) throw new Error("Wait for active model work before adding an account");
     const provider = this.originals.get(providerId) ?? ctx.modelRegistry.getProvider(providerId);
@@ -546,6 +890,6 @@ export class Accounts {
     // the previous identity's limits (including probes in other Pi processes).
     if (existing && action !== "add") this.store.resetHealthForCredentialChange(name);
     await this.ready(ctx);
-    ctx.ui.notify(`Account ${name} added for ${providerId}. Choose routing in /jar settings → Pi, or /jar accounts mode sticky`, "info");
+    ctx.ui.notify(`Account ${name} added for ${providerId}. Choose routing in /jar settings → Accounts, or /jar accounts mode sticky`, "info");
   }
 }

@@ -19,33 +19,70 @@ export interface QuotaProviderStats {
 }
 export interface QuotaStats { enabled: boolean; requests: number; failures: number; providers: QuotaProviderStats[] }
 
-function windowValue(value: unknown): QuotaWindow | undefined {
-  if (!value || typeof value !== "object") return undefined;
-  const item = value as Record<string, unknown>;
-  if (typeof item.used !== "number" || !Number.isFinite(item.used) || item.used < 0 || item.used > 100) return undefined;
-  return { used: item.used, ...(typeof item.resetsAt === "number" && Number.isFinite(item.resetsAt) ? { resetsAt: item.resetsAt } : {}) };
+export function validResetTime(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
-function parseQuota(value: unknown): Quota | undefined {
-  if (!value || typeof value !== "object") return undefined;
+export function isQuotaFresh(checkedAt: number | undefined, now: number): boolean {
+  return typeof checkedAt === "number" && Number.isFinite(checkedAt) && checkedAt <= now && checkedAt + QUOTA_TTL_MS > now;
+}
+
+function windowValue(value: unknown): QuotaWindow | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const item = value as Record<string, unknown>;
+  if (typeof item.used !== "number" || !Number.isFinite(item.used) || item.used < 0 || item.used > 100) return undefined;
+  const resetsAt = validResetTime(item.resetsAt);
+  return { used: item.used, ...(resetsAt !== undefined ? { resetsAt } : {}) };
+}
+
+export function normalizeQuota(value: unknown): Quota | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const object = value as Record<string, unknown>;
   const fiveHour = windowValue(object.fiveHour);
   const week = windowValue(object.week);
   return fiveHour || week ? { ...(fiveHour ? { fiveHour } : {}), ...(week ? { week } : {}) } : undefined;
 }
 
+function parseQuota(value: unknown): Quota | undefined {
+  return normalizeQuota(value);
+}
+
 /** True when a window's reset time has passed, so the snapshot no longer describes the provider's current limits. */
 export function quotaWindowReset(quota: Quota | undefined, now: number): boolean {
-  return [quota?.fiveHour, quota?.week].some(window => window?.resetsAt !== undefined && window.resetsAt <= now);
+  return [quota?.fiveHour, quota?.week].some(window => {
+    const reset = validResetTime(window?.resetsAt);
+    return reset !== undefined && reset <= now;
+  });
 }
-/** The snapshot without windows that already reset; undefined when nothing known remains. */
-export function activeQuota(quota: Quota | undefined, now: number): Quota | undefined {
-  if (!quota) return undefined;
+/**
+ * The snapshot without windows that already reset; undefined when nothing known remains.
+ * When `checkedAt` is supplied and the snapshot TTL has expired, windows lacking a confirmed
+ * future `resetsAt` are also dropped so stale reset-less snapshots are not presented as current.
+ */
+export function activeQuota(quota: Quota | undefined, now: number, checkedAt?: number): Quota | undefined {
+  const normalized = normalizeQuota(quota);
+  if (!normalized) return undefined;
+  const fresh = checkedAt === undefined ? true : isQuotaFresh(checkedAt, now);
   const active: Quota = {};
-  if (quota.fiveHour && !(quota.fiveHour.resetsAt !== undefined && quota.fiveHour.resetsAt <= now)) active.fiveHour = quota.fiveHour;
-  if (quota.week && !(quota.week.resetsAt !== undefined && quota.week.resetsAt <= now)) active.week = quota.week;
+  for (const key of ["fiveHour", "week"] as const) {
+    const window = normalized[key];
+    if (!window) continue;
+    const reset = validResetTime(window.resetsAt);
+    if (reset !== undefined && reset <= now) continue;
+    if (reset === undefined && !fresh) continue;
+    active[key] = reset !== undefined ? { used: window.used, resetsAt: reset } : { used: window.used };
+  }
   if (!active.fiveHour && !active.week) return undefined;
   return active;
+}
+
+/** True when a snapshot has a 100%-used window with no confirmed future reset time and its TTL expired. */
+export function hasStaleExhaustedWindow(quota: Quota | undefined, checkedAt: number | undefined, now: number): boolean {
+  if (isQuotaFresh(checkedAt, now)) return false;
+  const normalized = normalizeQuota(quota);
+  if (!normalized) return false;
+  return [normalized.fiveHour, normalized.week].some(window =>
+    window !== undefined && window.used >= 100 && validResetTime(window.resetsAt) === undefined);
 }
 
 const publishedCache = new Map<string, { raw: string; expiresAt?: number; value?: Quota }>();

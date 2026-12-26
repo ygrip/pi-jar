@@ -4,13 +4,17 @@ import {
   type SimpleStreamOptions, type TranscriptContext, type AnyModel, type ProviderHeaders
 } from "@earendil-works/pi-ai";
 import { ContinuityError } from "./account-continuity.ts";
-import type { AccountDefinition, AccountHealth, AccountStore } from "./account-store.ts";
+import type { AccountDefinition, AccountHealth, AccountStore, HealthReadResult } from "./account-store.ts";
 import { isUnsafeRouting, type AccountRoutingSettings } from "./account-settings.ts";
-import { fetchQuota, quotaWindowReset, QUOTA_TTL_MS, type Quota, type QuotaProvider } from "./quota.ts";
+import {
+  activeQuota, fetchQuota, hasStaleExhaustedWindow, isQuotaFresh, normalizeQuota,
+  quotaWindowReset, QUOTA_MAX_BACKOFF_MS, QUOTA_TTL_MS, validResetTime,
+  type Quota, type QuotaProvider
+} from "./quota.ts";
 
-/** Longest a quota-first request waits for first-ever quota probes. */
+/** Longest a quota-first or stale-exhausted revalidation request waits for probes. */
 const COLD_QUOTA_WAIT_MS = 500;
-/** One account's catalog check may not hold up the others: a slow or hung account is skipped after this. */
+/** One account's catalog or runtime check may not hold up the others: a slow or hung account is skipped after this. */
 const CATALOG_CHECK_TIMEOUT_MS = 5000;
 /**
  * After a catalog miss the account's catalog is re-discovered, but at most this often per account,
@@ -18,23 +22,29 @@ const CATALOG_CHECK_TIMEOUT_MS = 5000;
  */
 const CATALOG_REFRESH_MIN_INTERVAL_MS = 30_000;
 /**
- * A quota snapshot whose reset time has passed is re-probed at once instead of waiting out its TTL,
- * but never more often than this, so an endpoint that still reports the old window is not hammered.
+ * A quota snapshot whose reset time has passed (or whose lookup failed) is re-probed at most this
+ * often initially, backing off exponentially on repeated failures up to QUOTA_MAX_BACKOFF_MS.
  */
 const QUOTA_RESET_REPROBE_MIN_MS = 30_000;
 /** Usage-endpoint lookups running at once per provider; a large pool queues instead of bursting. */
 const QUOTA_PROBE_CONCURRENCY = 4;
 type StreamOptions = SimpleStreamOptions | ApiStreamOptions<Api>;
+type ModelRuntimePromise = ReturnType<AccountStore["models"]>;
+export type QuotaState = "ok" | "exhausted" | "stale-exhausted" | "stale" | "cooldown" | "unknown" | "lookup-failed" | "health-error";
+
 interface AccountState {
   definition: AccountDefinition;
+  provider: Provider;
   /** Credential identity this runtime was built for; a change means the cached runtime is stale. */
   generation?: string;
-  models: ReturnType<AccountStore["models"]>;
+  /** Lazily initialized only when this account's runtime is actually needed (catalog, quota auth, dispatch). */
+  models?: ModelRuntimePromise;
   health: AccountHealth;
   pending?: Promise<void>;
   invalidated?: boolean;
   disposing?: boolean;
   nextCheck: number;
+  quotaFailures: number;
   /** Sanitized result of the last usage lookup; read by the explicit refresh report. */
   quotaOutcome?: QuotaOutcome;
   /** When a snapshot that had already reset was last re-probed. */
@@ -51,21 +61,112 @@ interface AccountState {
 export interface AccountRouteStatus {
   name: string; provider: string; blockedUntil?: number; remaining?: number; inFlight: number; lastUsed: boolean; warning?: string;
   catalogRefreshedAt?: number; catalogStatus?: string;
+  quotaState?: QuotaState; quotaStale?: boolean; resetsAt?: number; healthError?: string;
 }
 type QuotaOutcome = "updated" | "failed" | "no-data";
 export interface ModelRefreshReport { account: string; status: string; ok: boolean }
 export interface QuotaRefreshReport { account: string; status: string; ok: boolean }
 
-export function remainingQuota(quota: Quota | undefined, now: number): number | undefined {
+export function remainingQuota(quota: Quota | undefined, now: number, checkedAt?: number): number | undefined {
+  const active = activeQuota(quota, now, checkedAt);
   let remaining: number | undefined;
-  for (const window of [quota?.fiveHour, quota?.week]) {
+  for (const window of [active?.fiveHour, active?.week]) {
     if (!window || !Number.isFinite(window.used) || window.used < 0 || window.used > 100) continue;
-    if (window.resetsAt !== undefined && window.resetsAt <= now) continue;
     const value = 100 - window.used;
     remaining = Math.min(remaining ?? 100, value);
   }
   return remaining;
 }
+
+export interface QuotaClassification {
+  state: QuotaState;
+  remaining?: number;
+  stale: boolean;
+  resetsAt?: number;
+  staleExhausted: boolean;
+  activeZeroResetKnown: boolean;
+}
+
+/**
+ * Classify an account's quota/cooldown health without confusing a stale reset-less 100% snapshot
+ * for a confirmed active zero or confusing a failed usage lookup for unlimited allowance.
+ */
+export function classifyAccountQuota(
+  health: AccountHealth,
+  now: number,
+  quotaOutcome?: QuotaOutcome,
+  quotaError?: string
+): QuotaClassification {
+  const normalized = normalizeQuota(health.quota);
+  const hasTimestamp = typeof health.checkedAt === "number" && Number.isFinite(health.checkedAt);
+  const fresh = hasTimestamp ? isQuotaFresh(health.checkedAt, now) : undefined;
+  const active = activeQuota(normalized, now, hasTimestamp ? health.checkedAt : undefined);
+  const activeRemaining = remainingQuota(normalized, now, hasTimestamp ? health.checkedAt : undefined);
+
+  const futureResets = [active?.fiveHour, active?.week]
+    .map(w => validResetTime(w?.resetsAt))
+    .filter((ts): ts is number => ts !== undefined && ts > now);
+  const exhaustedFutureResets = [active?.fiveHour, active?.week]
+    .filter(w => w !== undefined && w.used >= 100)
+    .map(w => validResetTime(w?.resetsAt))
+    .filter((ts): ts is number => ts !== undefined && ts > now);
+
+  if ((health.blockedUntil ?? 0) > now) {
+    return {
+      state: "cooldown",
+      remaining: activeRemaining,
+      stale: fresh === false,
+      resetsAt: health.blockedUntil,
+      staleExhausted: false,
+      activeZeroResetKnown: exhaustedFutureResets.length > 0
+    };
+  }
+
+  // Confirmed active zero: either a window with a valid future resetsAt is at 100%,
+  // or a fresh snapshot (within TTL) reports 100%.
+  if (exhaustedFutureResets.length > 0 || (activeRemaining === 0 && fresh === true)) {
+    return {
+      state: "exhausted",
+      remaining: 0,
+      stale: fresh === false,
+      resetsAt: exhaustedFutureResets.length ? Math.max(...exhaustedFutureResets) : undefined,
+      staleExhausted: false,
+      activeZeroResetKnown: exhaustedFutureResets.length > 0
+    };
+  }
+
+  // Stale or untimestamped 100%-used window with no confirmed future reset time.
+  if (hasStaleExhaustedWindow(normalized, health.checkedAt, now)) {
+    return {
+      state: "stale-exhausted",
+      remaining: undefined,
+      stale: true,
+      resetsAt: undefined,
+      staleExhausted: true,
+      activeZeroResetKnown: false
+    };
+  }
+
+  if (activeRemaining !== undefined) {
+    return {
+      state: "ok",
+      remaining: activeRemaining,
+      stale: fresh === false,
+      resetsAt: futureResets.length ? Math.min(...futureResets) : undefined,
+      staleExhausted: false,
+      activeZeroResetKnown: false
+    };
+  }
+
+  if (quotaOutcome === "failed" || quotaError) {
+    return { state: "lookup-failed", remaining: undefined, stale: Boolean(normalized), staleExhausted: false, activeZeroResetKnown: false };
+  }
+  if (normalized) {
+    return { state: "stale", remaining: undefined, stale: true, staleExhausted: false, activeZeroResetKnown: false };
+  }
+  return { state: "unknown", remaining: undefined, stale: false, staleExhausted: false, activeZeroResetKnown: false };
+}
+
 export function retryAfter(response: ProviderResponse, now: number): number {
   const headers = new Headers(response.headers);
   const value = headers.get("retry-after");
@@ -107,6 +208,7 @@ export class AccountRouter {
   private states = new Map<string, AccountState>();
   private sticky = new Map<string, string>();
   private cursor = new Map<string, number>();
+  private sessionInFlight = new Map<string, number>();
   private store: AccountStore;
   private settings: () => AccountRoutingSettings;
   private now: () => number;
@@ -122,16 +224,76 @@ export class AccountRouter {
     this.quotaFetcher = quotaFetcher;
   }
 
+  /** Whether any routed request is currently in-flight for the given logical session ID. */
+  hasInFlightSession(sessionId: string | undefined): boolean {
+    return Boolean(sessionId && (this.sessionInFlight.get(sessionId) ?? 0) > 0);
+  }
+  /** The account last dispatched for this provider in this process, if any. */
+  lastDispatchedAccount(providerId: string | undefined): string | undefined {
+    return providerId ? this.sticky.get(providerId) : undefined;
+  }
+  private enterSession(sessionId: string | undefined): void {
+    if (!sessionId) return;
+    this.sessionInFlight.set(sessionId, (this.sessionInFlight.get(sessionId) ?? 0) + 1);
+  }
+  private leaveSession(sessionId: string | undefined): void {
+    if (!sessionId) return;
+    const next = (this.sessionInFlight.get(sessionId) ?? 1) - 1;
+    if (next <= 0) this.sessionInFlight.delete(sessionId);
+    else this.sessionInFlight.set(sessionId, next);
+  }
+
+  private readHealthSafe(name: string): HealthReadResult {
+    if (typeof this.store.readHealth === "function") return this.store.readHealth(name);
+    try { return { ok: true, health: this.store.health(name) }; }
+    catch { return { ok: false, error: "health cache is unreadable or corrupt" }; }
+  }
+
   /**
-   * One state per account label. Another Pi process can remove and re-create a label under a
-   * different provider, auth type, variable or identity, so a cached runtime is reused only while
-   * all of those still match; otherwise it is retired and rebuilt.
+   * Lazily initialize an account's native ModelRuntime only when needed, with immediate rejection
+   * attachment so unused or aborted candidates can never trigger an unhandledRejection.
    */
-  private state(account: AccountDefinition, provider: Provider): AccountState {
-    let health = this.store.health(account.name);
+  private getModels(state: AccountState, signal?: AbortSignal): ModelRuntimePromise {
+    if (state.invalidated) return Promise.reject(new RoutingError("Account runtime was invalidated before use"));
+    if (!state.models) {
+      const created = Promise.resolve().then(() => this.store.models(state.definition, state.provider));
+      // Immediately observe rejections so a skipped, timed-out or aborted candidate never crashes Node.
+      created.catch(() => {
+        if (state.models === created) state.models = undefined;
+      });
+      state.models = created;
+    }
+    const pending = state.models;
+    return this.withinCatalogTimeout(signal, () => pending);
+  }
+
+  /**
+   * One state per account label, isolated from health errors on other accounts.
+   * Another Pi process can remove and re-create a label under a different provider, auth type,
+   * variable or identity, so a cached runtime is reused only while all of those still match;
+   * otherwise it is retired and rebuilt lazily on next use.
+   */
+  private tryState(account: AccountDefinition, provider: Provider): { ok: true; state: AccountState } | { ok: false; error: string } {
+    let read = this.readHealthSafe(account.name);
+    if (!read.ok) {
+      const stale = this.states.get(account.name);
+      if (stale) {
+        this.retire(stale);
+        this.states.delete(account.name);
+        this.dropLastUsed(account.name);
+      }
+      return read;
+    }
+    let health = read.health;
     if (!health.credentialGeneration) {
-      this.store.ensureCredentialGeneration(account.name);
-      health = this.store.health(account.name);
+      try {
+        this.store.ensureCredentialGeneration(account.name);
+        read = this.readHealthSafe(account.name);
+        if (!read.ok) return read;
+        health = read.health;
+      } catch {
+        return { ok: false, error: "health cache could not be initialized" };
+      }
     }
     let state = this.states.get(account.name);
     if (state && !this.sameIdentity(state, account, health)) {
@@ -141,12 +303,24 @@ export class AccountRouter {
       state = undefined;
     }
     if (!state) {
-      state = { definition: account, generation: health.credentialGeneration, models: this.store.models(account, provider), health, nextCheck: 0, inFlight: 0 };
+      state = {
+        definition: account,
+        provider,
+        generation: health.credentialGeneration,
+        models: undefined,
+        health,
+        nextCheck: 0,
+        quotaFailures: 0,
+        inFlight: 0
+      };
       this.states.set(account.name, state);
+    } else {
+      state.provider = provider;
     }
     state.health = health;
-    return state;
+    return { ok: true, state };
   }
+
   /** Pi 1.11 exposes native runtime disposal; older supported runtimes do not.
    * Retire only once after active provider calls have drained. Native disposal
    * fences pending refresh/persistence; existing generation guards remain authoritative.
@@ -155,7 +329,9 @@ export class AccountRouter {
     state.invalidated = true;
     if (state.inFlight || state.disposing) return;
     state.disposing = true;
-    void state.models.then(runtime => {
+    const models = state.models;
+    if (!models) return;
+    void models.then(runtime => {
       const disposable = runtime as typeof runtime & { dispose?: () => void | Promise<void> };
       return disposable.dispose?.();
     }).catch(() => { /* retired runtime must not fail a later account request */ });
@@ -191,57 +367,76 @@ export class AccountRouter {
     const now = this.now();
     if (state.pending) return waitForQuota(state.pending, signal);
     if (state.invalidated || this.states.get(state.definition.name) !== state) return;
-    const shared = this.store.health(state.definition.name);
+    const read = this.readHealthSafe(state.definition.name);
+    if (!read.ok) {
+      state.quotaOutcome = "failed";
+      state.quotaError = read.error;
+      return;
+    }
+    const shared = read.health;
     if (shared.credentialGeneration !== state.generation) {
       this.invalidate(state.definition.name);
       return;
     }
     state.health = shared;
     const reset = this.resetSnapshotDue(state, shared.quota, now);
-    if (!force && !reset && typeof shared.checkedAt === "number" && shared.checkedAt <= now && shared.checkedAt + QUOTA_TTL_MS > now) {
+    if (!force && !reset && isQuotaFresh(shared.checkedAt, now)) {
       if (this.isCurrentRoute(state)) this.onRoute?.(state.definition.name, provider, shared);
       return;
     }
     if (!force && !reset && state.nextCheck > now) return;
     if (reset) state.resetProbeAt = now;
     const generation = shared.credentialGeneration;
-    state.pending = (async () => {
+    const pending = (async () => {
       let quota: Quota | undefined;
       try {
         quota = await this.withProbeSlot(provider, async () => {
           // Queued behind other probes: the account may have been signed out or replaced meanwhile.
           if (state.invalidated || this.states.get(state.definition.name) !== state) return undefined;
-          return this.quotaFetcher(provider as QuotaProvider, async (id) => (await state.models).getAuth(id), AbortSignal.timeout(5000));
+          const probeSignal = AbortSignal.timeout(5000);
+          return this.quotaFetcher(provider as QuotaProvider, async (id) => (await this.getModels(state, probeSignal)).getAuth(id), probeSignal);
         });
         state.quotaError = undefined;
         state.quotaOutcome = quota ? "updated" : "no-data";
+        if (quota) state.quotaFailures = 0;
       } catch {
         state.quotaOutcome = "failed";
-        // Preserve known limits during endpoint outages; do not mistake unknown quota for zero.
+        state.quotaFailures++;
+        // Preserve known limits during endpoint outages; do not mistake unknown quota for zero or unlimited.
         state.quotaError = "Quota lookup unavailable; provider limits still apply";
       }
       // An idle session can sign out/reconnect while an unbilled quota probe is
       // still running. Guard both this process's runtime and the persisted
       // identity epoch, so another Pi process cannot resurrect old credentials' quota.
       if (state.invalidated || this.states.get(state.definition.name) !== state) return;
-      let nextCheck = this.now() + QUOTA_TTL_MS;
+      const settledAt = this.now();
+      let nextCheck = settledAt + QUOTA_TTL_MS;
       if (quota) {
-        const checkedAt = this.now();
-        nextCheck = checkedAt + QUOTA_TTL_MS;
-        state.health = this.store.updateHealth(state.definition.name, current =>
-          state.invalidated || this.states.get(state.definition.name) !== state
-            || current.credentialGeneration !== generation
-            ? current : { ...current, quota, checkedAt });
+        try {
+          state.health = this.store.updateHealth(state.definition.name, current =>
+            state.invalidated || this.states.get(state.definition.name) !== state
+              || current.credentialGeneration !== generation
+              ? current : { ...current, quota, checkedAt: settledAt });
+        } catch {
+          state.quotaOutcome = "failed";
+          state.quotaError = "Quota snapshot could not be saved; health cache may be corrupt";
+        }
         if (!state.invalidated && this.states.get(state.definition.name) === state
           && state.health.credentialGeneration === generation && this.isCurrentRoute(state)) {
           this.onRoute?.(state.definition.name, provider, state.health);
         }
+      } else if (state.quotaOutcome === "failed") {
+        // Bounded exponential backoff so transient outages recover promptly without hot-looping.
+        const backoff = Math.min(QUOTA_MAX_BACKOFF_MS, QUOTA_RESET_REPROBE_MIN_MS * 2 ** Math.max(0, state.quotaFailures - 1));
+        nextCheck = settledAt + backoff;
       }
       if (!state.invalidated) {
         state.nextCheck = nextCheck;
         this.onQuotaChange?.();
       }
     })().finally(() => { state.pending = undefined; });
+    pending.catch(() => {});
+    state.pending = pending;
     return waitForQuota(state.pending, signal);
   }
   /** True when the stored snapshot has a window that already reset and a re-probe is not rate-limited. */
@@ -249,8 +444,8 @@ export class AccountRouter {
     if (!quotaWindowReset(quota, now)) return false;
     return state.resetProbeAt === undefined || now - state.resetProbeAt >= QUOTA_RESET_REPROBE_MIN_MS;
   }
-  /** `settings` is the policy captured when the request was dispatched; retries reuse it. */
-  private async select(provider: Provider, model: AnyModel, tried: Set<string>, settings: AccountRoutingSettings, signal?: AbortSignal, bound?: string): Promise<AccountState> {
+  /** `settings` is the policy captured when the request was dispatched. */
+  private async select(provider: Provider, model: AnyModel, settings: AccountRoutingSettings, signal?: AbortSignal, bound?: string): Promise<AccountState> {
     if (this.configurationError) throw new RoutingError(this.configurationError);
     if (isUnsafeRouting(settings)) throw new RoutingError(`Account routing policy is unsafe (${settings.invalid}); reset it with /jar accounts mode`);
     // Provider IDs are the credential boundary. Model IDs are not globally unique,
@@ -263,10 +458,13 @@ export class AccountRouter {
     // Sanitized per-account reasons, so a rejection says which rule excluded which account.
     const rejections: string[] = [];
     const accounts: AccountDefinition[] = [];
-    for (const account of this.store.list()) {
-      if (account.provider !== provider.id) continue;
+    const providerAccounts = this.store.list().filter(account => account.provider === provider.id);
+    if (bound && !providerAccounts.some(account => account.name === bound)) {
+      rejections.push(`${bound}: bound session account is no longer configured for ${provider.id} (use /jar accounts handoff ${provider.id} <name> [portable] or /jar accounts to transition)`);
+    }
+    for (const account of providerAccounts) {
       if (bound && account.name !== bound) continue;
-      const exclusion = this.exclusionReason(account, settings, pinnedName, tried);
+      const exclusion = this.exclusionReason(account, settings, pinnedName, bound);
       if (exclusion) {
         rejections.push(`${account.name}: ${exclusion}`);
         continue;
@@ -275,29 +473,54 @@ export class AccountRouter {
         accounts.push(account);
         continue;
       }
-      if (!unreadable.includes(account.name)) rejections.push(`${account.name}: not signed in or credential missing`);
+      if (!unreadable.includes(account.name)) {
+        const hint = bound === account.name ? " (reconnect or use /jar accounts handoff to transition)" : "";
+        rejections.push(`${account.name}: not signed in or credential missing${hint}`);
+      }
     }
-    const states = accounts.map(account => this.state(account, provider));
+    const states: AccountState[] = [];
+    for (const account of accounts) {
+      const built = this.tryState(account, provider);
+      if (!built.ok) {
+        const hint = bound === account.name
+          ? ` (run /jar accounts repair ${account.name}, reconnect, or use /jar accounts handoff)`
+          : ` (run /jar accounts repair ${account.name} or reconnect)`;
+        rejections.push(`${account.name}: ${built.error}${hint}`);
+        continue;
+      }
+      states.push(built.state);
+    }
     // Remote quota endpoints can stall for seconds. Routing uses the latest shared
     // quota snapshot and starts coalesced refreshes asynchronously, never gating
     // a healthy request on a usage endpoint. Provider 429 remains authoritative.
+    const now = this.now();
     const coldProbes: Promise<void>[] = [];
+    const revalidationProbes: Promise<void>[] = [];
     for (const state of states) {
-      // state() just read the health file; refreshQuota re-reads it only when a probe is due.
+      const needsRevalidation = state.definition.auth === "oauth"
+        && ["anthropic", "openai-codex"].includes(provider.id)
+        && hasStaleExhaustedWindow(state.health.quota, state.health.checkedAt, now);
       const probe = this.refreshQuota(state).catch(() => {
         state.quotaError = "Quota lookup unavailable; provider limits still apply";
       });
       if (state.health.quota === undefined) coldProbes.push(probe);
+      if (needsRevalidation) revalidationProbes.push(probe);
     }
-    // quota-first ranks by remaining quota, so with no snapshot at all the order would be
-    // arbitrary. Give the first probes a short, bounded head start; other modes never wait.
-    if (settings.mode === "quota-first" && coldProbes.length) {
-      await this.waitBriefly(Promise.all(coldProbes), COLD_QUOTA_WAIT_MS);
-      for (const state of states) state.health = this.store.health(state.definition.name);
+    // Give stale-exhausted snapshots a bounded head start to revalidate before rejecting,
+    // and give quota-first cold probes a bounded head start so ranking isn't arbitrary.
+    const waitList = [...revalidationProbes, ...(settings.mode === "quota-first" ? coldProbes : [])];
+    if (waitList.length) {
+      await this.waitBriefly(Promise.all(waitList), COLD_QUOTA_WAIT_MS);
     }
     signal?.throwIfAborted();
     const candidates: AccountState[] = [];
     for (const state of states) {
+      const freshRead = this.readHealthSafe(state.definition.name);
+      if (!freshRead.ok) {
+        rejections.push(`${state.definition.name}: ${freshRead.error} (run /jar accounts repair ${state.definition.name} or reconnect)`);
+        continue;
+      }
+      state.health = freshRead.health;
       const unavailable = this.unavailableReason(state);
       if (unavailable) rejections.push(`${state.definition.name}: ${unavailable}`);
       else candidates.push(state);
@@ -309,23 +532,45 @@ export class AccountRouter {
       throw new RoutingError(`No eligible ${provider.id} account for ${model.id}; check /jar accounts, profile allowlist, login and quota resets${skipped}.${reasons}`);
     }
     this.sticky.set(provider.id, selected.definition.name);
-    selected.health = this.store.health(selected.definition.name);
+    const finalHealth = this.readHealthSafe(selected.definition.name);
+    if (finalHealth.ok) selected.health = finalHealth.health;
     if (this.isCurrentRoute(selected)) this.onRoute?.(selected.definition.name, provider.id, selected.health);
     selected.inFlight++;
     return selected;
   }
-  /** Why the profile allowlist, a pin or an earlier failed attempt excludes this account; undefined when none does. */
-  private exclusionReason(account: AccountDefinition, settings: AccountRoutingSettings, pinnedName: string | undefined, tried: Set<string>): string | undefined {
-    if (settings.accounts.length && !settings.accounts.includes(account.name)) return "excluded by profile allowlist";
-    if (pinnedName && account.name !== pinnedName) return `provider is pinned to ${pinnedName}`;
-    if (tried.has(account.name)) return "already failed for this request";
+  /** Why the profile allowlist or a pin excludes this account; undefined when none does. */
+  private exclusionReason(account: AccountDefinition, settings: AccountRoutingSettings, pinnedName: string | undefined, bound?: string): string | undefined {
+    if (settings.accounts.length && !settings.accounts.includes(account.name)) {
+      return bound === account.name
+        ? "bound session account is excluded by profile allowlist (adjust allowlist or use /jar accounts handoff)"
+        : "excluded by profile allowlist";
+    }
+    if (pinnedName && account.name !== pinnedName) {
+      return bound === account.name
+        ? `session is bound to ${account.provider}/${account.name}, which conflicts with profile pin ${pinnedName} (use /jar accounts handoff ${account.provider} ${pinnedName} [portable], /jar accounts auto ${account.provider}, or /jar accounts)`
+        : `provider is pinned to ${pinnedName}`;
+    }
     return undefined;
   }
   /** Why a credentialed account cannot take the request right now; undefined when it can. */
   private unavailableReason(state: AccountState): string | undefined {
     const now = this.now();
-    if ((state.health.blockedUntil ?? 0) > now) return "cooling down after a provider rate limit";
-    if (remainingQuota(state.health.quota, now) === 0) return "quota exhausted until its window resets";
+    const classified = classifyAccountQuota(state.health, now, state.quotaOutcome, state.quotaError);
+    if (classified.state === "cooldown") return "cooling down after a provider rate limit";
+    if (classified.state === "exhausted") {
+      return classified.activeZeroResetKnown
+        ? "quota exhausted until its window resets"
+        : "quota exhausted (reset time unknown)";
+    }
+    if (classified.state === "stale-exhausted") {
+      if (state.quotaOutcome === "failed") {
+        return "stale exhausted quota (reset time unknown) and usage lookup failed; provider limits still apply — retry shortly or run /jar accounts refresh-models";
+      }
+      if (state.quotaOutcome === "no-data") {
+        return "stale exhausted quota (reset time unknown); usage endpoint returned no limits — run /jar accounts refresh-models";
+      }
+      return "stale exhausted quota (reset time unknown); awaiting fresh usage check — retry shortly or run /jar accounts refresh-models";
+    }
     if ((state.unavailableUntil ?? 0) > now) return "model catalog lookup failed or timed out; retrying shortly";
     return undefined;
   }
@@ -344,18 +589,22 @@ export class AccountRouter {
     try { await Promise.race([work, timeout]); }
     finally { if (timer) clearTimeout(timer); }
   }
-  /** Most preferred first. Failover walks this list, so only the winner is ever validated. */
+  /** Most preferred first for initial selection; catalog validation walks this list so only the winner is initialized. */
   private preferenceOrder(candidates: AccountState[], providerId: string, settings: AccountRoutingSettings): AccountState[] {
     const ordered = [...candidates];
     if (!ordered.length) return ordered;
     if (settings.mode === "quota-first") {
-      ordered.sort((a, b) => (remainingQuota(b.health.quota, this.now()) ?? -1) - (remainingQuota(a.health.quota, this.now()) ?? -1)
-        || a.inFlight - b.inFlight || a.definition.name.localeCompare(b.definition.name));
+      const now = this.now();
+      ordered.sort((a, b) => {
+        const qa = classifyAccountQuota(a.health, now, a.quotaOutcome, a.quotaError).remaining ?? -1;
+        const qb = classifyAccountQuota(b.health, now, b.quotaOutcome, b.quotaError).remaining ?? -1;
+        return qb - qa || a.inFlight - b.inFlight || a.definition.name.localeCompare(b.definition.name);
+      });
     } else if (settings.mode === "sticky") {
       const name = this.sticky.get(providerId);
       const index = ordered.findIndex(state => state.definition.name === name);
       if (index > 0) ordered.unshift(ordered.splice(index, 1)[0]!);
-    } else if (settings.mode === "round-robin") {
+    } else if (settings.mode === "round-robin" && ordered.length > 1) {
       const cursor = this.cursor.get(providerId) ?? 0;
       this.cursor.set(providerId, cursor + 1);
       ordered.push(...ordered.splice(0, cursor % ordered.length));
@@ -364,12 +613,12 @@ export class AccountRouter {
   }
   /**
    * Credential-scoped catalog validation: the first account that serves this exact model wins.
-   * Each check is time-limited, so a hung account is skipped (and cooled down) instead of
+   * Each check is time-limited, so a hung or failing account is skipped (and cooled down) instead of
    * blocking healthy accounts behind it.
    */
   private async firstEligible(ordered: AccountState[], provider: Provider, model: AnyModel, rejections: string[], signal?: AbortSignal): Promise<AccountState | undefined> {
-    // Pass 1 reads catalogs only, in preference order: a healthy fallback is never delayed by
-    // another account's network discovery.
+    // Pass 1 reads catalogs only, in preference order: a healthy candidate is never delayed by
+    // another account's runtime initialization or network discovery.
     const misses: AccountState[] = [];
     for (const state of ordered) {
       signal?.throwIfAborted();
@@ -419,7 +668,7 @@ export class AccountRouter {
   /** A reason string when the account catalog does not serve this exact model, undefined when it does. */
   private checkCatalog(state: AccountState, provider: Provider, model: AnyModel, signal?: AbortSignal): Promise<string | undefined> {
     return this.withinCatalogTimeout(signal, async checkSignal => {
-      const models = await (await state.models).getAllAvailable(provider.id, { signal: checkSignal });
+      const models = await (await this.getModels(state, checkSignal)).getAllAvailable(provider.id, { signal: checkSignal });
       const sameId = models.filter(candidate => candidate.provider === provider.id && candidate.id === model.id);
       if (!sameId.length) return "model missing from the account's catalog";
       const requestedType = model.type ?? "chat";
@@ -429,13 +678,32 @@ export class AccountRouter {
     });
   }
   private async withinCatalogTimeout<T>(signal: AbortSignal | undefined, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
-    const limit = AbortSignal.timeout(this.catalogTimeoutMs);
-    const checkSignal = signal ? AbortSignal.any([signal, limit]) : limit;
-    // A catalog check that ignores its abort signal must still lose the race.
+    signal?.throwIfAborted();
+    const limit = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    const checkSignal = signal ? AbortSignal.any([signal, limit.signal]) : limit.signal;
+    // A ref'd timer ensures hung promises reliably time out without allowing the event loop to exit early.
     const timedOut = new Promise<never>((_, reject) => {
-      limit.addEventListener("abort", () => reject(new Error("model catalog check timed out")), { once: true });
+      timer = setTimeout(() => {
+        const err = new Error("model catalog check timed out");
+        limit.abort(err);
+        reject(err);
+      }, this.catalogTimeoutMs);
+      if (signal) {
+        onAbort = () => reject(signal.reason);
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
     });
-    return Promise.race([work(checkSignal), timedOut]);
+    const task = Promise.resolve().then(() => work(checkSignal));
+    // Observe late rejections from `task` if the timeout or abort wins the race.
+    task.catch(() => {});
+    try {
+      return await Promise.race([task, timedOut]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+    }
   }
   /**
    * Re-discovers one account's model catalog with that account's own credentials. Concurrent callers
@@ -446,10 +714,10 @@ export class AccountRouter {
     if (state.catalogRefresh) return waitForQuota(state.catalogRefresh, signal);
     const last = state.catalogRefreshedAt;
     if (!force && last !== undefined && this.now() - last < CATALOG_REFRESH_MIN_INTERVAL_MS) return Promise.resolve();
-    state.catalogRefresh = (async () => {
+    const pending = (async () => {
       try {
         const result = await this.withinCatalogTimeout(undefined, async refreshSignal => {
-          const models = await state.models;
+          const models = await this.getModels(state, refreshSignal);
           return models.refresh({ providers: [provider.id], allowNetwork: true, force: true, signal: refreshSignal });
         });
         if (result.errors.has(provider.id)) state.catalogStatus = "refresh failed (provider discovery error)";
@@ -460,6 +728,8 @@ export class AccountRouter {
       }
       state.catalogRefreshedAt = this.now();
     })().finally(() => { state.catalogRefresh = undefined; });
+    pending.catch(() => {});
+    state.catalogRefresh = pending;
     return waitForQuota(state.catalogRefresh, signal);
   }
   /** Explicit refresh of every credentialed account of one provider; the result is reported per account. */
@@ -468,7 +738,9 @@ export class AccountRouter {
     const accounts = this.store.list().filter(account => account.provider === providerId);
     return Promise.all(accounts.map(async account => {
       if (!this.hasUsableCredentials(account, unreadable)) return { account: account.name, status: "skipped: not signed in or credential unreadable", ok: false };
-      const state = this.state(account, provider);
+      const built = this.tryState(account, provider);
+      if (!built.ok) return { account: account.name, status: `skipped: ${built.error}`, ok: false };
+      const state = built.state;
       await this.refreshCatalog(state, provider, true);
       // A successful refresh also clears a catalog-failure cooldown so the account is tried again at once.
       if (state.catalogStatus === "refreshed") state.unavailableUntil = undefined;
@@ -495,7 +767,9 @@ export class AccountRouter {
       && !(skipNative && account.source === "native"));
     await Promise.all(definitions.map(account => {
       if (account.provider !== provider.id || !["anthropic", "openai-codex"].includes(provider.id)) return;
-      return this.refreshQuota(this.state(account, provider));
+      const built = this.tryState(account, provider);
+      if (!built.ok) return;
+      return this.refreshQuota(built.state);
     }));
   }
   /**
@@ -510,7 +784,9 @@ export class AccountRouter {
       if (!supported) return { account: account.name, status: "skipped: provider has no usage endpoint", ok: false };
       if (account.auth !== "oauth") return { account: account.name, status: "skipped: usage lookup needs an OAuth login", ok: false };
       if (!this.hasUsableCredentials(account, unreadable)) return { account: account.name, status: "skipped: not signed in or credential unreadable", ok: false };
-      const state = this.state(account, provider);
+      const built = this.tryState(account, provider);
+      if (!built.ok) return { account: account.name, status: `skipped: ${built.error}`, ok: false };
+      const state = built.state;
       state.quotaOutcome = undefined;
       await this.refreshQuota(state, undefined, true);
       if (state.quotaOutcome === "updated") return { account: account.name, status: "updated", ok: true };
@@ -532,14 +808,40 @@ export class AccountRouter {
     this.dropLastUsed(name);
   }
   status(): AccountRouteStatus[] {
+    const now = this.now();
+    const policy = this.settings();
     return this.store.list().map(account => {
-      const health = this.store.health(account.name);
-      return { name: account.name, provider: account.provider, blockedUntil: health.blockedUntil,
-        remaining: remainingQuota(health.quota, this.now()), inFlight: this.states.get(account.name)?.inFlight ?? 0,
-        lastUsed: this.settings().mode !== "off" && this.sticky.get(account.provider) === account.name,
-        warning: this.states.get(account.name)?.quotaError,
-        catalogRefreshedAt: this.states.get(account.name)?.catalogRefreshedAt,
-        catalogStatus: this.states.get(account.name)?.catalogStatus };
+      const state = this.states.get(account.name);
+      const read = this.readHealthSafe(account.name);
+      if (!read.ok) {
+        return {
+          name: account.name,
+          provider: account.provider,
+          inFlight: state?.inFlight ?? 0,
+          lastUsed: false,
+          quotaState: "health-error",
+          healthError: read.error,
+          warning: read.error,
+          catalogRefreshedAt: state?.catalogRefreshedAt,
+          catalogStatus: state?.catalogStatus
+        };
+      }
+      const health = read.health;
+      const classified = classifyAccountQuota(health, now, state?.quotaOutcome, state?.quotaError);
+      return {
+        name: account.name,
+        provider: account.provider,
+        blockedUntil: health.blockedUntil,
+        remaining: classified.remaining,
+        inFlight: state?.inFlight ?? 0,
+        lastUsed: policy.mode !== "off" && !isUnsafeRouting(policy) && this.sticky.get(account.provider) === account.name,
+        warning: state?.quotaError,
+        catalogRefreshedAt: state?.catalogRefreshedAt,
+        catalogStatus: state?.catalogStatus,
+        quotaState: classified.state,
+        quotaStale: classified.stale,
+        resetsAt: classified.resetsAt
+      };
     });
   }
   private cleanOptions<T extends { apiKey?: string; headers?: ProviderHeaders; env?: Record<string, string> }>(options: T = {} as T): T {
@@ -558,8 +860,13 @@ export class AccountRouter {
     return async (response: ProviderResponse, model: TModel): Promise<void> => {
       if (response.status === 429) {
         const blockedUntil = retryAfter(response, this.now());
-        state.health = this.store.updateHealth(state.definition.name, current =>
-          current.credentialGeneration !== generation ? current : { ...current, blockedUntil });
+        try {
+          state.health = this.store.updateHealth(state.definition.name, current =>
+            current.credentialGeneration !== generation ? current : { ...current, blockedUntil });
+        } catch {
+          // Keep in-memory cooldown even if disk health cache became unreadable mid-request.
+          state.health = { ...state.health, blockedUntil: Math.max(state.health.blockedUntil ?? 0, blockedUntil) };
+        }
       }
       await callback?.(response, model);
     };
@@ -615,11 +922,12 @@ export class AccountRouter {
           const guarded = this.store.continuityOptions(provider.id, options as unknown as SimpleStreamOptions, active());
           const bound = this.store.continuity.binding(provider.id, guarded?.sessionId);
           if (!active()) return provider.generateImages!(model, context, options);
-          const state = await this.select(provider, model, new Set(), this.settings(), options?.signal, bound?.account);
-          try { return await (await state.models).generateImages(model, context, {
+          const state = await this.select(provider, model, this.settings(), options?.signal, bound?.account);
+          this.enterSession(guarded?.sessionId);
+          try { return await (await this.getModels(state, options?.signal)).generateImages(model, context, {
             ...this.cleanOptions(options), onResponse: this.observeResponse(state, options?.onResponse)
           }); }
-          finally { this.release(state); }
+          finally { this.leaveSession(guarded?.sessionId); this.release(state); }
         } catch (error) {
           if (error instanceof ContinuityError) this.store.recordContinuityRejection?.(error);
           let stopReason: "error" | "aborted" = "error";
@@ -636,11 +944,12 @@ export class AccountRouter {
           const guarded = this.store.continuityOptions(provider.id, options as unknown as SimpleStreamOptions, active());
           const bound = this.store.continuity.binding(provider.id, guarded?.sessionId);
           if (!active()) return provider.classify!(model, context, options);
-          const state = await this.select(provider, model, new Set(), this.settings(), options?.signal, bound?.account);
-          try { return await (await state.models).classify(model, context, {
+          const state = await this.select(provider, model, this.settings(), options?.signal, bound?.account);
+          this.enterSession(guarded?.sessionId);
+          try { return await (await this.getModels(state, options?.signal)).classify(model, context, {
             ...this.cleanOptions(options), onResponse: this.observeResponse(state, options?.onResponse)
           }); }
-          finally { this.release(state); }
+          finally { this.leaveSession(guarded?.sessionId); this.release(state); }
         } catch (error) {
           if (error instanceof ContinuityError) this.store.recordContinuityRejection?.(error);
           let stopReason: "error" | "aborted" = "error";
@@ -707,61 +1016,66 @@ export class AccountRouter {
   }
   private route(provider: Provider, model: Model<Api>, context: TranscriptContext, options: StreamOptions = {}, simple: boolean): AssistantMessageEventStream {
     const output = createAssistantMessageEventStream();
-    // One policy per request: a mode or allowlist change applies to the next request, never a retry.
+    // One policy per request: a mode or allowlist change applies to the next request, never an in-flight call.
     const settings = this.settings();
     void (async () => {
       let started = false;
-      const tried = new Set<string>();
       try {
+        options.signal?.throwIfAborted();
+        if ("deferred" in options && options.deferred) throw new RoutingError("Deferred requests require account routing off");
         const guarded = this.store.continuityOptions(provider.id, options as SimpleStreamOptions, true);
-        while (true) {
-          options.signal?.throwIfAborted();
-          if ("deferred" in options && options.deferred) throw new RoutingError("Deferred requests require account routing off");
-          const bound = this.store.continuity.binding(provider.id, guarded?.sessionId);
-          if (bound && tried.size) throw new RoutingError("Bound account is rate limited; wait for reset or start a fresh session");
-          const state = await this.select(provider, model, tried, settings, options.signal, bound?.account);
-          tried.add(state.definition.name);
-          let response: ProviderResponse | undefined;
-          let exposed = false;
-          let retry = false;
-          let terminal = false;
-          const attemptOptions = { ...this.cleanOptions(options),
-            maxRetries: 0, maxRetryDelayMs: 0,
-            onResponse: this.observeResponse(state, async (value: ProviderResponse, selected: Model<Api>) => {
-              response = value;
-              await options.onResponse?.(value, selected);
-            }) };
-          try {
-            const models = await state.models;
-            let attempt: AssistantMessageEventStream;
-            if (simple) attempt = models.streamSimple(model, context, attemptOptions as SimpleStreamOptions);
-            else attempt = models.stream(model, context, attemptOptions as ApiStreamOptions<Api>);
-            for await (const event of attempt) {
-              if (event.type === "start") {
-                if (event.partial.content.length) exposed = true;
-                if (!started) { output.push(event); started = true; }
-                continue;
-              }
-              if (event.type === "error" && !exposed && !options.signal?.aborted
-                && event.reason !== "aborted" && event.error.usage.totalTokens === 0 && event.error.usage.cost.total === 0 && response?.status === 429) {
-                retry = true;
-                break;
-              }
-              exposed = true;
-              terminal = event.type === "done" || event.type === "error";
-              output.push(event);
-              if (terminal) break;
+        const bound = this.store.continuity.binding(provider.id, guarded?.sessionId);
+        const state = await this.select(provider, model, settings, options.signal, bound?.account);
+        let response: ProviderResponse | undefined;
+        let exposed = false;
+        let rateLimitedBeforeOutput = false;
+        let terminal = false;
+        const attemptOptions = { ...this.cleanOptions(options),
+          maxRetries: 0, maxRetryDelayMs: 0,
+          onResponse: this.observeResponse(state, async (value: ProviderResponse, selected: Model<Api>) => {
+            response = value;
+            await options.onResponse?.(value, selected);
+          }) };
+        this.enterSession(guarded?.sessionId);
+        let released = false;
+        const releaseOnce = () => {
+          if (released) return;
+          released = true;
+          this.leaveSession(guarded?.sessionId);
+          this.release(state);
+        };
+        try {
+          const models = await this.getModels(state, options.signal);
+          let attempt: AssistantMessageEventStream;
+          if (simple) attempt = models.streamSimple(model, context, attemptOptions as SimpleStreamOptions);
+          else attempt = models.stream(model, context, attemptOptions as ApiStreamOptions<Api>);
+          for await (const event of attempt) {
+            if (event.type === "start") {
+              if (event.partial.content.length) exposed = true;
+              if (!started) { output.push(event); started = true; }
+              continue;
             }
-          } finally { this.release(state); }
-          if (retry) {
-            // A zero-usage 429 does not grant permission to disclose a transcript to another account.
-            // Account labels are never inferred to be compatible, even if the account pool is eligible.
-            throw new RoutingError("Account rate limited before output; wait for reset or explicitly start a fresh session on another account");
+            if (event.type === "error" && !exposed && !options.signal?.aborted
+              && event.reason !== "aborted" && event.error.usage.totalTokens === 0 && event.error.usage.cost.total === 0 && response?.status === 429) {
+              rateLimitedBeforeOutput = true;
+              break;
+            }
+            exposed = true;
+            terminal = event.type === "done" || event.type === "error";
+            if (terminal) releaseOnce();
+            output.push(event);
+            if (terminal) break;
           }
-          if (!terminal) throw new RoutingError("Provider stream ended without a final response; request was not replayed");
-          output.end();
-          return;
+        } finally {
+          releaseOnce();
         }
+        if (rateLimitedBeforeOutput) {
+          // A clean HTTP 429 records a shared cooldown and returns an explicit error; it never
+          // replays or transfers a transcript across account boundaries.
+          throw new RoutingError(`Account ${state.definition.name} was rate limited by ${provider.id} (HTTP 429) before output; cooldown recorded. Automatic cross-account 429 failover is disabled — wait for reset or use /jar accounts handoff ${provider.id} <name> [portable] to switch explicitly`);
+        }
+        if (!terminal) throw new RoutingError("Provider stream ended without a final response; request was not replayed");
+        output.end();
       } catch (error) {
         if (error instanceof ContinuityError) this.store.recordContinuityRejection?.(error);
         const message = failureMessage(model, error, options.signal);

@@ -5,7 +5,7 @@ import { FOOTER_FIELDS, type FooterField } from "./footer-settings.ts";
 import { ICON_SETS } from "./icons.ts";
 import { GOAL_ROUND_CHOICES, MAX_SUBAGENT_CHOICES, type JarAccent, type JarVisualSettings } from "./settings.ts";
 import type { ProfileAction } from "./profile-ui.ts";
-import { ACCOUNT_ROUTING_MODES, isUnsafeRouting, withRoutingMode } from "./account-settings.ts";
+import { ACCOUNT_ROUTING_MODES, isUnsafeRouting, withRoutingMode, type AccountRoutingSettings } from "./account-settings.ts";
 
 const LABELS: Record<FooterField, string> = {
   model: "Model", effort: "Model effort", sessionName: "Session name", cwd: "Working directory",
@@ -21,6 +21,10 @@ export interface PiPreferences {
   setFullscreen(enabled: boolean): void;
   setCopyOnSelect(enabled: boolean): void;
 }
+export interface AccountRoutingUiOptions {
+  effective?: () => AccountRoutingSettings;
+  readOnlyReason?: () => string | undefined;
+}
 
 /** A single settings screen, keyboard-accessible everywhere and clickable in Pi fullscreen mode. */
 export async function openJarSettings(
@@ -30,7 +34,8 @@ export async function openJarSettings(
   availableAccents: readonly string[],
   pi?: PiPreferences,
   profiles?: { activeName(): string; open(action: ProfileAction): Promise<void> },
-  manageAccounts?: () => Promise<void>
+  manageAccounts?: () => Promise<void>,
+  routingOptions?: AccountRoutingUiOptions
 ): Promise<void> {
   if (!ctx.hasUI || ctx.mode !== "tui") return;
   const PAGES: Page[] = ["appearance", "footer", "pi", "accounts", ...(profiles ? ["profiles" as const] : [])];
@@ -74,6 +79,8 @@ export async function openJarSettings(
         return;
       } else if (page === "accounts") {
         if (index === 0) {
+          const readOnly = routingOptions?.readOnlyReason?.();
+          if (readOnly) { ctx.ui.notify(readOnly, "warning"); return; }
           const currentIndex = ACCOUNT_ROUTING_MODES.indexOf(isUnsafeRouting(state.accountRouting) ? "quota-first" : state.accountRouting.mode);
           const mode = ACCOUNT_ROUTING_MODES[(currentIndex + 1) % ACCOUNT_ROUTING_MODES.length]!;
           update({ ...state, accountRouting: withRoutingMode(state.accountRouting, mode) });
@@ -194,10 +201,17 @@ export async function openJarSettings(
             row(6, "Cache diagnostics (explain cache breaks)", state.cacheDiagnostics ? "ON" : "OFF", state.cacheDiagnostics),
             row(7, "Repeated-read stub (unchanged re-reads)", state.readCache ? "ON" : "OFF", state.readCache),
             row(8, "Lazy tool output (stub stale large results)", state.lazyToolOutput ? "ON" : "OFF", state.lazyToolOutput)
-          ] : page === "accounts" ? [
-            row(0, "Account routing policy", isUnsafeRouting(state.accountRouting) ? "BLOCKED (unsafe)" : state.accountRouting.mode.toUpperCase(), state.accountRouting.mode !== "off"),
-            ...(manageAccounts ? [row(1, "Manage accounts…", "OPEN", true)] : [])
-          ] : page === "profiles" ? [
+          ] : page === "accounts" ? (() => {
+            const routing = routingOptions?.effective?.() ?? state.accountRouting;
+            const readOnly = Boolean(routingOptions?.readOnlyReason?.());
+            const value = isUnsafeRouting(routing)
+              ? (readOnly ? "BLOCKED (INHERITED)" : "BLOCKED (unsafe)")
+              : `${routing.mode.toUpperCase()}${readOnly ? " (INHERITED)" : ""}`;
+            return [
+              row(0, "Account routing policy", value, routing.mode !== "off"),
+              ...(manageAccounts ? [row(1, "Manage accounts…", "OPEN", true)] : [])
+            ];
+          })() : page === "profiles" ? [
             row(0, "Switch profile…", profiles!.activeName(), true),
             row(1, "Create profile…", "OPEN", true)
           ] : [

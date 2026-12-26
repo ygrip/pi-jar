@@ -85,13 +85,27 @@ export async function openAccountHub(ctx: ExtensionContext, accounts: Accounts, 
       const members = accountList().filter(account => account.provider === provider
         && (providerMatch || words.every(word => `${providerTerms} ${account.name}`.toLocaleLowerCase().includes(word))));
       const pinned = policy().pinned?.[provider];
+      const bound = accounts.sessionBinding?.(provider);
       const statuses = statusList();
       const allow = policy().accounts;
+      const mode = policy().mode;
+      const unsafe = isUnsafeRouting(policy());
+      const topRow = !registered ? []
+        : unsafe ? [{ kind: "routing" as const, label: "Routing BLOCKED (unsafe policy) · press R to reset" }]
+        : mode === "off" ? [{ kind: "routing" as const, label: "Native Pi auth · routing off (press R to enable)" }]
+        : [{ kind: "auto" as const, label: `Automatic selection · ${mode} (new sessions)${pinned ? "" : " · default"}` }];
       return [
-        ...(registered ? [{ kind: "auto" as const, label: `Automatic selection · ${policy().mode}${pinned ? "" : " · current"}` }] : []),
+        ...topRow,
         ...members.map(account => {
           const status = statuses.find(item => item.name === account.name);
-          const quota = status?.remaining === undefined ? "quota ?" : `${Math.round(status.remaining)}% left`;
+          let quota = "quota ?";
+          if (status?.quotaState === "health-error") quota = "health error";
+          else if (status?.quotaState === "exhausted") quota = "0% left";
+          else if (status?.quotaState === "stale-exhausted") quota = "stale 0%";
+          else if (status?.remaining !== undefined) quota = `${status.quotaStale ? "stale " : ""}${Math.round(status.remaining)}% left`;
+          else if ((status?.blockedUntil ?? 0) > Date.now()) quota = "cooldown";
+          else if (status?.quotaState === "lookup-failed") quota = "lookup failed";
+          else if (status?.quotaState === "stale") quota = "quota stale";
           const blocked = (status?.blockedUntil ?? 0) > Date.now();
           const missing = !hasCredentials(account);
           const excluded = allow.length > 0 && !allow.includes(account.name);
@@ -100,8 +114,17 @@ export async function openAccountHub(ctx: ExtensionContext, accounts: Accounts, 
             const email = accounts.store.email?.(account);
             if (email) identity = ` · ${email}`;
           } catch { identity = " · email unavailable"; }
-          const flags = [pinned === account.name ? "PINNED" : "", !pinned && status?.lastUsed ? "LAST USED" : "", blocked ? "COOLDOWN" : "",
-            missing ? "SIGN IN" : "", excluded ? "EXCLUDED" : ""].filter(Boolean).join(" · ");
+          const flags = [
+            bound?.account === account.name ? "SESSION" : "",
+            pinned === account.name ? "PINNED" : "",
+            !pinned && status?.lastUsed ? "LAST USED" : "",
+            blocked ? "COOLDOWN" : "",
+            status?.quotaState === "exhausted" ? "EXHAUSTED" : "",
+            status?.quotaState === "stale-exhausted" ? "STALE QUOTA" : "",
+            status?.quotaState === "health-error" ? "HEALTH ERROR" : "",
+            missing ? "SIGN IN" : "",
+            excluded ? "EXCLUDED" : ""
+          ].filter(Boolean).join(" · ");
           return { kind: "account" as const, name: account.name,
             label: `${account.name} · ${account.source === "native" ? "Pi OAuth" : account.auth === "oauth" ? "OAuth" : "API"} · ${quota}${flags ? " · " + flags : ""}${identity}` };
         }),
@@ -136,6 +159,10 @@ export async function openAccountHub(ctx: ExtensionContext, accounts: Accounts, 
       if (!selected) return;
       if (selected.kind === "auto" && provider) {
         done({ kind: "auto", provider });
+        return;
+      }
+      if (selected.kind === "routing") {
+        act("routing");
         return;
       }
       if (selected.kind === "account" && provider) {
@@ -220,7 +247,14 @@ export async function openAccountHub(ctx: ExtensionContext, accounts: Accounts, 
         accountIndex = Math.max(0, Math.min(accountIndex, rows.length - 1));
         providerHits = []; accountHits = []; columnSplit = -1;
         const headerLine = header(" pi-jar  /  Accounts", available);
-        const summary = normal(` Pi native providers · ${allAccounts.length} accounts · ${isUnsafeRouting(policy()) ? "BLOCKED (unsafe policy)" : policy().mode.toUpperCase()} · selected: ${provider ?? "none"}`, available);
+        const currentPolicy = policy();
+        const bound = provider ? accounts.sessionBinding?.(provider) : undefined;
+        const modeLabel = isUnsafeRouting(currentPolicy)
+          ? "BLOCKED (unsafe policy)"
+          : currentPolicy.mode === "off" ? "OFF (native auth)" : currentPolicy.mode.toUpperCase();
+        const readOnlyLabel = accounts.isReadOnlyPolicy?.() ? " · INHERITED READ-ONLY" : "";
+        const boundLabel = bound ? ` · session: ${bound.account}` : "";
+        const summary = normal(` Pi native providers · ${allAccounts.length} accounts · ${modeLabel}${readOnlyLabel} · selected: ${provider ?? "none"}${boundLabel}`, available);
         const searchLine = searching ? search.render(Math.max(1, available))[0]! : theme.fg("dim", " / search · Tab switch pane · Enter open · Esc close");
         const out = [headerLine, summary, normal(searchLine, available), theme.fg("dim", "─".repeat(available))];
         const detail = (item: (typeof rows)[number], index: number, max: number): string => {

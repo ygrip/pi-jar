@@ -1574,16 +1574,17 @@ test("invalidated native account runtime drains in-flight dispatch before option
   assert.deepEqual(disposed,["a"]);
 });
 
-test("pin feedback explains provider-scoped affinity and fresh account handoff", t => {
+test("pin refuses to silently create a conflicting pin on a bound session and points to safe handoff", t => {
   const f = fixture(t);
   let settings: AccountRoutingSettings = {mode:"sticky",accounts:[]};
   const accounts = new Accounts({} as never,()=>settings, value=>{settings=value;},f.directory);
   const account = accounts.store.list().find(item=>item.name==="a")!;
   accounts.store.continuity.authorize(account,accounts.store.health("a").credentialGeneration,model,context,{sessionId:"session",apiKey:"key-a"});
   accounts.store.currentSession=()=>({id:"session",hasHistory:()=>true});
-  const notices:string[]=[];
-  accounts.pin("openai","b",{ui:{notify:(msg:string)=>notices.push(msg)}} as never);
-  assert.match(notices.join("\n"), /Current session keeps openai\/a affinity/);
-  assert.match(notices.join("\n"), /handoff/);
+  assert.throws(
+    () => accounts.pin("openai","b",{ui:{notify:()=>{}}} as never),
+    /Current session is bound to openai\/a.*handoff/
+  );
+  assert.equal(settings.pinned, undefined, "profile pin must not be mutated into conflict with current session");
   assert.equal(accounts.store.continuity.binding("openai","session")?.account,"a");
 });
