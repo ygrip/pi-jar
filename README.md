@@ -4,6 +4,8 @@ A warm, role-aware TUI and workflow extension for [Pi](https://github.com/earend
 
 > Requires Pi **1.5.0+** (`@earendil-works/*` 1.x). Native provider/credential APIs handle account routing and locked OAuth refresh; Pi 1.5 remains the minimum; Pi 1.8 adds native advisor/commit usage records and custom session-directory discovery. The explicit compatibility matrix includes Pi 1.5, 1.8 and 1.11; Pi 1.11 additionally exposes provider-reported OpenAI reasoning removal diagnostics where supported.
 
+**Read the guide:** [Pi Jar: Making Pi My Own Agent Workspace](https://readynaz.com/blog/post/pi-jar-0-2-0/) (historical 0.2.0 walkthrough), and the [Pi Jar project overview](https://readynaz.com/portfolio/pi-jar/).
+
 ## Why Pi-Jar?
 
 **Pi-Jar** is a play on **pijar**, an Indonesian word for a glow or shining light. **Pi** refers to the coding agent this project extends; together, the name evokes *pijar*: a small light that helps illuminate the work in your terminal. The flame imagery and Ember mascot carry that idea through the interface.
